@@ -3,3 +3,22 @@ data/
 .DS_Store
 Thumbs.db
 .cookie
+# Go
+*.so
+*.test
+*.out
+vendor/
+
+# Nakama
+data/
+modules/*.so
+
+# Local config (شامل رمزها)
+.env
+local.yml
+docker-compose.override.yml
+
+# IDE
+.vscode/
+.idea/
+*.swp
