@@ -1,0 +1,4347 @@
+═══════════════════════════════════════════════════════════════════
+  PROJECT STRUCTURE
+═══════════════════════════════════════════════════════════════════
+
+./docker-compose.yml
+./Dockerfile.build
+./go.mod
+./go.sum
+./grafana/provisioning/dashboards/dashboards.yml
+./grafana/provisioning/datasources/prometheus.yml
+./internal/config/constants.go
+./internal/domain/backgammon/board.go
+./internal/domain/backgammon/board_test.go
+./internal/domain/backgammon/dice.go
+./internal/domain/backgammon/errors.go
+./internal/domain/backgammon/game.go
+./internal/domain/backgammon/gammon.go
+./internal/domain/backgammon/gammon_test.go
+./internal/domain/backgammon/move.go
+./internal/match/handler.go
+./internal/match/history.go
+./internal/matchmaking/handler.go
+./internal/matchmaking/idempotent.go
+./internal/match/settlement.go
+./internal/reconcile/reconcile.go
+./internal/rpc/leaderboard.go
+./internal/rpc/list_tables.go
+./internal/rpc/match_history.go
+./internal/rpc/register.go
+./internal/rpc/start_game.go
+./internal/security/hooks.go
+./internal/security/ratelimit.go
+./internal/security/validation.go
+./internal/telegram/http.go
+./internal/telegram/validate.go
+./internal/telegram/validate_test.go
+./internal/transport/codec.go
+./internal/transport/messages.go
+./local.yml
+./main.go
+./prometheus.yml
+
+═══════════════════════════════════════════════════════════════════
+  GO SOURCE FILES
+═══════════════════════════════════════════════════════════════════
+
+───── FILE: ./internal/config/constants.go ─────
+
+package config
+
+import (
+	"os"
+	"strconv"
+)
+
+const (
+	OpGameStart          int64 = 1
+	OpGameAborted        int64 = 2
+	OpDiceRolled         int64 = 3
+	OpMoveApplied        int64 = 4
+	OpGameEnded          int64 = 5
+	OpError              int64 = 6
+	OpPlayerDisconnected int64 = 7
+	OpMoveUndone         int64 = 8
+	OpDoubleOffered      int64 = 9
+	OpDoubleAccepted     int64 = 10
+	OpDoubleDropped      int64 = 11
+	OpTurnTimedOut       int64 = 12
+	OpChatMessage        int64 = 13
+)
+
+const (
+	MaxBetAmount          int64 = 10_000
+	MinBetAmount          int64 = 0
+	MaxMessageBytes             = 4096
+	MatchTickRate               = 1
+	DisconnectGraceSeconds      = 30
+	PreGameGraceSeconds         = 60
+	MaxConsecutiveAutoPass      = 3
+	StartBalanceMultiplier      = 3
+	GammonMaxMultiplier         = 3
+)
+
+// 🔒 AllowedBetAmounts — میزهای مجاز (whitelist)
+// هر بازیکن فقط با این مبالغ می‌تواند وارد matchmaking شود.
+// - 0 = Free Play (میز تمرین، بدون شرط)
+// - 1-10 = میزهای کوچک
+// - 100-1000 (گام ۱۰۰) = میزهای بزرگ
+// برای حذف Free Play، 0 را از این لیست پاک کنید.
+var AllowedBetAmounts = []int64{
+	0, // Free Play / تمرین
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10,20,30,40,50,60,70,80,90,
+	100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
+}
+
+// IsAllowedBet بررسی می‌کند آیا مبلغ شرط در لیست میزهای مجاز است.
+func IsAllowedBet(amount int64) bool {
+	for _, b := range AllowedBetAmounts {
+		if b == amount {
+			return true
+		}
+	}
+	return false
+}
+
+// MinBalanceForBet حداقل موجودی لازم برای ورود به میز.
+// = bet × 3 (پوشش بدترین باخت: Backgammon در cube=1)
+func MinBalanceForBet(bet int64) int64 {
+	return bet * StartBalanceMultiplier
+}
+
+// BetLabel نام نمایشی برای هر میز.
+func BetLabel(bet int64) string {
+	if bet == 0 {
+		return "Free Play"
+	}
+	if bet == 1 {
+		return "1 Coin"
+	}
+	return strconv.FormatInt(bet, 10) + " Coins"
+}
+
+var TurnTimerSeconds = getEnvInt("TURN_TIMER_SECONDS", 60)
+
+func getEnvInt(key string, defaultVal int) int {
+	if v := os.Getenv(key); v != "" {
+		if i, err := strconv.Atoi(v); err == nil {
+			return i
+		}
+	}
+	return defaultVal
+}
+
+───── FILE: ./internal/domain/backgammon/board.go ─────
+
+package backgammon
+
+import "fmt"
+
+const (
+	BoardSize         = 24
+	BarIndex          = 24
+	BorneOffIndex     = 25
+	CheckersPerPlayer = 15
+)
+
+type Board [26]int
+
+func NewBoard() Board {
+	var b Board
+	b[0] = 2
+	b[11] = 5
+	b[16] = 3
+	b[18] = 5
+	b[23] = -2
+	b[12] = -5
+	b[7] = -3
+	b[5] = -5
+	return b
+}
+
+func (b Board) Clone() Board { return b }
+
+func (b Board) Validate() error {
+	white, black := 0, 0
+	for _, v := range b[:BarIndex] {
+		if v > 0 {
+			white += v
+		} else {
+			black += -v
+		}
+	}
+	if b[BarIndex] > 0 {
+		white += b[BarIndex]
+	} else {
+		black += -b[BarIndex]
+	}
+	white += b[BorneOffIndex]
+	black += -b[BorneOffIndex]
+
+	if white != CheckersPerPlayer || black != CheckersPerPlayer {
+		return fmt.Errorf("invalid board: white=%d, black=%d", white, black)
+	}
+	return nil
+}
+
+// CountBorneOff (legacy) — unreliable when both players have borne off.
+// Use OnBoardCount for game logic.
+func (b Board) CountBorneOff(player int) int {
+	if player == 1 {
+		return b[BorneOffIndex]
+	}
+	return -b[BorneOffIndex]
+}
+
+// 🔒 OnBoardCount — reliable on-board count (points 0-23 + bar 24).
+// 15 - OnBoardCount(player) = actual borne-off count for that player.
+func (b Board) OnBoardCount(player int) int {
+	count := 0
+	for i := 0; i <= BarIndex; i++ {
+		if player == 1 && b[i] > 0 {
+			count += b[i]
+		} else if player == -1 && b[i] < 0 {
+			count += -b[i]
+		}
+	}
+	return count
+}
+
+// 🔒 AllBorneOff — true if all 15 checkers of player are borne off.
+func (b Board) AllBorneOff(player int) bool {
+	return b.OnBoardCount(player) == 0
+}
+
+func (b Board) AllInHome(player int) bool {
+	if b[BarIndex] != 0 && ((player == 1 && b[BarIndex] > 0) || (player == -1 && b[BarIndex] < 0)) {
+		return false
+	}
+	for i := 0; i < BoardSize; i++ {
+		if player == 1 {
+			if i >= 6 && b[i] > 0 {
+				return false
+			}
+		} else {
+			if i < 18 && b[i] < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+───── FILE: ./internal/domain/backgammon/board_test.go ─────
+
+package backgammon
+
+import "testing"
+
+// ========== تست‌های پایه ==========
+
+func TestNewBoard(t *testing.T) {
+	b := NewBoard()
+	if err := b.Validate(); err != nil {
+		t.Fatalf("invalid board: %v", err)
+	}
+	if b[0] != 2 || b[11] != 5 || b[23] != -2 {
+		t.Fatal("initial setup wrong")
+	}
+}
+
+func TestRollDice(t *testing.T) {
+	g := NewGame(Player1)
+	dice, err := g.RollDice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dice) < 2 {
+		t.Fatalf("expected 2+ dice, got %d", len(dice))
+	}
+}
+
+func TestBasicMove(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+	before := g.Board[16]
+	result, err := g.ApplyMove(Player1, 16, 13)
+	if err != nil {
+		t.Fatalf("move failed: %v", err)
+	}
+	if g.Board[16] != before-1 {
+		t.Fatal("source not decremented")
+	}
+	if result == nil {
+		t.Fatal("no result")
+	}
+}
+
+// ========== تست‌های Undo ==========
+
+func TestUndoMove(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+
+	_, err := g.ApplyMove(Player1, 16, 13)
+	if err != nil {
+		t.Fatalf("move1 failed: %v", err)
+	}
+	if !g.CanUndo(Player1) {
+		t.Fatal("should be able to undo after first move")
+	}
+
+	entry, err := g.UndoMove(Player1)
+	if err != nil {
+		t.Fatalf("undo failed: %v", err)
+	}
+	if entry.From != 16 || entry.To != 13 {
+		t.Fatalf("undo entry wrong: %+v", entry)
+	}
+	if len(g.Dice) != 2 {
+		t.Fatalf("dice should be [3,5], got %v", g.Dice)
+	}
+	if g.Board[16] != 3 {
+		t.Fatalf("board not restored: Board[16]=%d", g.Board[16])
+	}
+
+	// هر دو تاس را بازی کنیم
+	_, err = g.ApplyMove(Player1, 16, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.ApplyMove(Player1, 18, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if g.CanUndo(Player1) {
+		t.Fatal("should NOT be able to undo after both dice used")
+	}
+	if _, err := g.UndoMove(Player1); err == nil {
+		t.Fatal("undo should fail")
+	}
+}
+
+func TestUndoAfterHitNotAllowed(t *testing.T) {
+	g := NewGame(Player1)
+	g.Board[5] = -1
+	g.Board[16] = 1
+	g.Dice = []int{11, 3}
+
+	_, err := g.ApplyMove(Player1, 16, 5)
+	if err != nil {
+		t.Fatalf("hit move failed: %v", err)
+	}
+
+	if g.CanUndo(Player1) {
+		t.Fatal("should NOT be able to undo after hit")
+	}
+}
+
+func TestUndoAfterBearOffNotAllowed(t *testing.T) {
+	g := NewGame(Player1)
+	g.Board = Board{}
+	g.Board[0] = 15
+	g.Board[23] = -15
+	g.Dice = []int{1, 3}
+
+	_, err := g.ApplyMove(Player1, 0, -1)
+	if err != nil {
+		t.Fatalf("bearoff move failed: %v", err)
+	}
+
+	if g.CanUndo(Player1) {
+		t.Fatal("should NOT be able to undo after bearoff")
+	}
+}
+
+func TestUndoAfterBothDiceAndEndTurn(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+
+	_, err := g.ApplyMove(Player1, 16, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.ApplyMove(Player1, 18, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g.EndTurn()
+
+	if g.CurrentTurn != Player2 {
+		t.Fatalf("turn should be Player2, got %d", g.CurrentTurn)
+	}
+	if g.CanUndo(Player1) {
+		t.Fatal("P1 should NOT undo after both dice + EndTurn")
+	}
+	if g.CanUndo(Player2) {
+		t.Fatal("P2 should NOT undo P1's move")
+	}
+	if _, err := g.UndoMove(Player1); err == nil {
+		t.Fatal("UndoMove should fail")
+	}
+}
+
+func TestUndoEntryHasPlayer(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+
+	g.ApplyMove(Player1, 16, 13)
+
+	if g.LastMove == nil {
+		t.Fatal("LastMove should be set")
+	}
+	if g.LastMove.Player != Player1 {
+		t.Fatalf("LastMove.Player = %d, want %d", g.LastMove.Player, Player1)
+	}
+}
+
+// ========== تست‌های Auto-Pass ==========
+
+func TestNoMovesScenario(t *testing.T) {
+	// سفید ۱ مهره روی میله، ۱۴ مهره خارج. همه‌ی ورودی‌های سفید (18-23) بلاک.
+	g := NewGame(Player1)
+	g.Board = Board{}
+	g.Board[BarIndex] = 1
+	g.Board[BorneOffIndex] = 14
+	for i := 18; i <= 23; i++ {
+		g.Board[i] = -2
+	}
+	g.Board[0] = -3
+
+	g.CurrentTurn = Player1
+	g.Dice = []int{1, 2}
+
+	if g.HasMovesLeft() {
+		t.Fatal("white should have no valid moves (on bar, all entries blocked)")
+	}
+
+	g.EndTurn()
+
+	if g.CurrentTurn != Player2 {
+		t.Fatalf("turn should be Player2 after auto-pass, got %d", g.CurrentTurn)
+	}
+	if len(g.Dice) != 0 {
+		t.Fatalf("dice should be cleared, got %v", g.Dice)
+	}
+}
+
+func TestNoMovesWhenBlocked(t *testing.T) {
+	// 🔒 سناریوی واقعاً بلاک‌شده: 15 مهره سفید در خانه 5، 3 مهره سیاه در هر یک
+	// از 5 خانه‌ی مقابل (0-4). تاس [1,2] — نه bear-off (exact=6)، نه حرکت عادی.
+	g := NewGame(Player1)
+	g.Board = Board{}
+	g.Board[5] = 15
+	for i := 0; i < 5; i++ {
+		g.Board[i] = -3
+	}
+	g.CurrentTurn = Player1
+	g.Dice = []int{1, 2}
+
+	if g.HasMovesLeft() {
+		t.Fatal("white should have no valid moves")
+	}
+}
+
+func TestHasMovesLeftNormal(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+
+	if !g.HasMovesLeft() {
+		t.Fatal("white should have moves in initial setup with dice [3,5]")
+	}
+}
+
+func TestHasMovesLeftAfterDoubleExhausted(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 3, 3, 3}
+
+	_, err := g.ApplyMove(Player1, 18, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.ApplyMove(Player1, 15, 12)
+	if err == nil {
+		t.Fatal("move should be blocked")
+	}
+
+	if !g.HasMovesLeft() {
+		t.Fatal("should still have moves (16→13 or 11→8)")
+	}
+}
+
+// ========== تست Bear-Off با Excess Die (باگ FIX شده) ==========
+
+func TestBearOffWithExcessDie(t *testing.T) {
+	// 🔒 تست باگ FIX شده: 1 مهره سفید در 0، 14 مهره bear-off شده.
+	// die=6 (excess، چون exact=1) باید bear-off را مجاز کند.
+	g := NewGame(Player1)
+	g.Board = Board{}
+	g.Board[0] = 1
+	g.Board[BorneOffIndex] = 14
+	g.CurrentTurn = Player1
+	g.Dice = []int{6, 5}
+
+	if !g.HasMovesLeft() {
+		t.Fatal("should have bear-off move (excess die from position 0)")
+	}
+
+	result, err := g.ApplyMove(Player1, 0, -1)
+	if err != nil {
+		t.Fatalf("bear-off with excess die failed: %v", err)
+	}
+	if !result.BorneOff {
+		t.Fatal("expected BorneOff=true")
+	}
+	if g.Board[BorneOffIndex] != 15 {
+		t.Fatalf("expected 15 borne off, got %d", g.Board[BorneOffIndex])
+	}
+}
+
+// ========== تست‌های Doubling Cube ==========
+
+func TestDoublingCubeInitial(t *testing.T) {
+	g := NewGame(Player1)
+	if g.CubeValue != 1 {
+		t.Fatalf("CubeValue should be 1, got %d", g.CubeValue)
+	}
+	if g.CubeOwner != 0 {
+		t.Fatalf("CubeOwner should be 0 (centered), got %d", g.CubeOwner)
+	}
+	if g.DoubleOffered != 0 {
+		t.Fatalf("DoubleOffered should be 0, got %d", g.DoubleOffered)
+	}
+}
+
+func TestOfferDouble(t *testing.T) {
+	g := NewGame(Player1)
+	if !g.CanOfferDouble(Player1) {
+		t.Fatal("Player1 should be able to offer at start of turn")
+	}
+	if err := g.OfferDouble(Player1); err != nil {
+		t.Fatalf("OfferDouble failed: %v", err)
+	}
+	if g.DoubleOffered != Player1 {
+		t.Fatalf("DoubleOffered should be Player1, got %d", g.DoubleOffered)
+	}
+}
+
+func TestCannotOfferAfterRoll(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+	if g.CanOfferDouble(Player1) {
+		t.Fatal("should NOT offer after rolling")
+	}
+}
+
+func TestCannotOfferWhenOpponentOwnsCube(t *testing.T) {
+	g := NewGame(Player1)
+	g.CubeOwner = Player2
+	if g.CanOfferDouble(Player1) {
+		t.Fatal("Player1 should NOT offer when Player2 owns cube")
+	}
+}
+
+func TestCanOfferWhenOwnsCube(t *testing.T) {
+	g := NewGame(Player1)
+	g.CubeOwner = Player1
+	if !g.CanOfferDouble(Player1) {
+		t.Fatal("Player1 SHOULD offer when owns cube")
+	}
+}
+
+func TestAcceptDouble(t *testing.T) {
+	g := NewGame(Player1)
+	g.OfferDouble(Player1)
+	if err := g.AcceptDouble(Player2); err != nil {
+		t.Fatalf("AcceptDouble failed: %v", err)
+	}
+	if g.CubeValue != 2 {
+		t.Fatalf("CubeValue should be 2, got %d", g.CubeValue)
+	}
+	if g.CubeOwner != Player2 {
+		t.Fatalf("CubeOwner should be Player2, got %d", g.CubeOwner)
+	}
+	if g.DoubleOffered != 0 {
+		t.Fatalf("DoubleOffered should be cleared, got %d", g.DoubleOffered)
+	}
+}
+
+func TestDropDouble(t *testing.T) {
+	g := NewGame(Player1)
+	g.OfferDouble(Player1)
+	winner, cubeValue, err := g.DropDouble(Player2)
+	if err != nil {
+		t.Fatalf("DropDouble failed: %v", err)
+	}
+	if winner != Player1 {
+		t.Fatalf("Winner should be Player1, got %d", winner)
+	}
+	if cubeValue != 1 {
+		t.Fatalf("CubeValue should stay 1, got %d", cubeValue)
+	}
+	if g.Winner != Player1 {
+		t.Fatalf("Game.Winner should be Player1, got %d", g.Winner)
+	}
+}
+
+func TestDropAfterAcceptedDouble(t *testing.T) {
+	g := NewGame(Player1)
+	g.OfferDouble(Player1)
+	g.AcceptDouble(Player2) // cube=2, owner=P2
+	g.EndTurn()
+	g.OfferDouble(Player2)
+	winner, cubeValue, err := g.DropDouble(Player1)
+	if err != nil {
+		t.Fatalf("DropDouble failed: %v", err)
+	}
+	if winner != Player2 {
+		t.Fatalf("Winner should be Player2, got %d", winner)
+	}
+	if cubeValue != 2 {
+		t.Fatalf("CubeValue should stay 2, got %d", cubeValue)
+	}
+}
+
+func TestCannotAcceptOwnOffer(t *testing.T) {
+	g := NewGame(Player1)
+	g.OfferDouble(Player1)
+	if err := g.AcceptDouble(Player1); err == nil {
+		t.Fatal("Player1 should NOT accept own offer")
+	}
+}
+
+func TestCannotOfferTwice(t *testing.T) {
+	g := NewGame(Player1)
+	g.OfferDouble(Player1)
+	if g.CanOfferDouble(Player1) {
+		t.Fatal("Player1 should NOT offer twice in a row")
+	}
+}
+
+───── FILE: ./internal/domain/backgammon/dice.go ─────
+
+package backgammon
+
+import (
+	"crypto/rand"
+	"math/big"
+)
+
+// SecureRoll یک تاس ۶ وجهی با crypto/rand تولید می‌کند.
+// 🔒 هرگز از math/rand استفاده نکنید: قابل پیش‌بینی است.
+func SecureRoll() (int, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(6))
+	if err != nil {
+		return 0, err
+	}
+	return int(n.Int64()) + 1, nil
+}
+
+// SecureRollPair دو تاس می‌ریزد. اگر دابل بود، ۴ مقدار برمی‌گرداند
+// (طبق قوانین تخته نرد، دابل چهار بار قابل استفاده است).
+func SecureRollPair() ([]int, error) {
+	d1, err := SecureRoll()
+	if err != nil {
+		return nil, err
+	}
+	d2, err := SecureRoll()
+	if err != nil {
+		return nil, err
+	}
+	if d1 == d2 {
+		return []int{d1, d1, d1, d1}, nil
+	}
+	return []int{d1, d2}, nil
+}
+
+───── FILE: ./internal/domain/backgammon/errors.go ─────
+
+package backgammon
+
+import "errors"
+
+var (
+	ErrInvalidMove            = errors.New("invalid move")
+	ErrNotYourTurn            = errors.New("not your turn")
+	ErrGameOver               = errors.New("game is over")
+	ErrDiceAlreadyRolled      = errors.New("dice already rolled this turn")
+	ErrCannotUndo             = errors.New("cannot undo move")
+	// 🔒 Doubling cube errors
+	ErrCannotDouble           = errors.New("cannot offer double")
+	ErrNoDoubleOffered        = errors.New("no double offer pending")
+	ErrNotYourResponse        = errors.New("not your response")
+	ErrWaitingDoubleResponse  = errors.New("waiting for double response")
+)
+
+───── FILE: ./internal/domain/backgammon/game.go ─────
+
+package backgammon
+
+const (
+	Player1 = 1
+	Player2 = -1
+)
+
+type UndoEntry struct {
+	Player      int
+	BoardBefore Board
+	DiceBefore  []int
+	From        int
+	To          int
+	Hit         bool
+	BorneOff    bool
+}
+
+type Game struct {
+	Board       Board
+	CurrentTurn int
+	Dice        []int
+	Winner      int
+	LastMove    *UndoEntry
+
+	CubeValue     int
+	CubeOwner     int
+	DoubleOffered int
+}
+
+func NewGame(firstPlayer int) *Game {
+	return &Game{
+		Board:         NewBoard(),
+		CurrentTurn:   firstPlayer,
+		Dice:          nil,
+		Winner:        0,
+		LastMove:      nil,
+		CubeValue:     1,
+		CubeOwner:     0,
+		DoubleOffered: 0,
+	}
+}
+
+func (g *Game) RollDice() ([]int, error) {
+	if g.DoubleOffered != 0 {
+		return nil, ErrWaitingDoubleResponse
+	}
+	if len(g.Dice) > 0 {
+		return nil, ErrDiceAlreadyRolled
+	}
+	if g.Winner != 0 {
+		return nil, ErrGameOver
+	}
+	g.LastMove = nil
+	dice, err := SecureRollPair()
+	if err != nil {
+		return nil, err
+	}
+	g.Dice = dice
+	return dice, nil
+}
+
+func (g *Game) ApplyMove(player, from, to int) (*MoveResult, error) {
+	if g.Winner != 0 {
+		return nil, ErrGameOver
+	}
+	if player != g.CurrentTurn {
+		return nil, ErrNotYourTurn
+	}
+	if len(g.Dice) == 0 {
+		return nil, ErrNoMatchingDie
+	}
+
+	boardBefore := g.Board
+	diceBefore := append([]int(nil), g.Dice...)
+
+	result, err := g.Board.ApplyMove(player, from, to, g.Dice)
+	if err != nil {
+		return nil, err
+	}
+
+	g.Board = result.Board
+	g.Dice = result.Dice
+
+	g.LastMove = &UndoEntry{
+		Player:      player,
+		BoardBefore: boardBefore,
+		DiceBefore:  diceBefore,
+		From:        from,
+		To:          to,
+		Hit:         result.Hit,
+		BorneOff:    result.BorneOff,
+	}
+
+	// 🔒 FIX: reliable win check via OnBoardCount (works when both have borne off)
+	if g.Board.AllBorneOff(Player1) {
+		g.Winner = Player1
+	} else if g.Board.AllBorneOff(Player2) {
+		g.Winner = Player2
+	}
+
+	return result, nil
+}
+
+func (g *Game) CanUndo(player int) bool {
+	if g.Winner != 0 {
+		return false
+	}
+	if g.LastMove == nil {
+		return false
+	}
+	if g.LastMove.Player != player {
+		return false
+	}
+	if g.LastMove.Hit || g.LastMove.BorneOff {
+		return false
+	}
+	if len(g.Dice) == 0 {
+		return false
+	}
+	return true
+}
+
+func (g *Game) UndoMove(player int) (*UndoEntry, error) {
+	if !g.CanUndo(player) {
+		return nil, ErrCannotUndo
+	}
+	entry := g.LastMove
+	g.Board = entry.BoardBefore
+	g.Dice = entry.DiceBefore
+	g.LastMove = nil
+	return entry, nil
+}
+
+func (g *Game) CanOfferDouble(player int) bool {
+	if g.Winner != 0 {
+		return false
+	}
+	if player != g.CurrentTurn {
+		return false
+	}
+	if len(g.Dice) > 0 {
+		return false
+	}
+	if g.DoubleOffered != 0 {
+		return false
+	}
+	if g.CubeOwner != 0 && g.CubeOwner != player {
+		return false
+	}
+	if g.CubeValue >= 64 {
+		return false
+	}
+	return true
+}
+
+func (g *Game) OfferDouble(player int) error {
+	if !g.CanOfferDouble(player) {
+		return ErrCannotDouble
+	}
+	g.DoubleOffered = player
+	return nil
+}
+
+func (g *Game) CanRespondDouble(player int) bool {
+	if g.Winner != 0 {
+		return false
+	}
+	if g.DoubleOffered == 0 {
+		return false
+	}
+	if g.DoubleOffered == player {
+		return false
+	}
+	return true
+}
+
+func (g *Game) AcceptDouble(player int) error {
+	if !g.CanRespondDouble(player) {
+		return ErrNoDoubleOffered
+	}
+	g.CubeValue *= 2
+	g.CubeOwner = player
+	g.DoubleOffered = 0
+	return nil
+}
+
+func (g *Game) DropDouble(player int) (winner int, cubeValue int, err error) {
+	if !g.CanRespondDouble(player) {
+		return 0, 0, ErrNoDoubleOffered
+	}
+	winner = g.DoubleOffered
+	cubeValue = g.CubeValue
+	g.Winner = winner
+	g.DoubleOffered = 0
+	return winner, cubeValue, nil
+}
+
+func (g *Game) EndTurn() {
+	if g.Winner == 0 {
+		g.endTurn()
+	}
+}
+
+func (g *Game) endTurn() {
+	g.Dice = nil
+	if g.CurrentTurn == Player1 {
+		g.CurrentTurn = Player2
+	} else {
+		g.CurrentTurn = Player1
+	}
+}
+
+func (g *Game) HasMovesLeft() bool {
+	if len(g.Dice) == 0 {
+		return false
+	}
+	player := g.CurrentTurn
+	allInHome := g.Board.AllInHome(player)
+	for from := 0; from <= BarIndex; from++ {
+		for _, die := range g.Dice {
+			if allInHome && from < BoardSize {
+				inHome := (player == Player1 && from < 6) || (player == Player2 && from >= 18)
+				if inHome {
+					if _, err := g.Board.ApplyMove(player, from, -1, []int{die}); err == nil {
+						return true
+					}
+				}
+			}
+			var to int
+			if from == BarIndex {
+				if player == Player1 {
+					to = 24 - die
+				} else {
+					to = die - 1
+				}
+			} else {
+				to = from - die*player
+			}
+			if to >= 0 && to < BoardSize {
+				if _, err := g.Board.ApplyMove(player, from, to, []int{die}); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+───── FILE: ./internal/domain/backgammon/gammon.go ─────
+
+package backgammon
+
+// DetectGammonType — determines the win type based on final board state.
+// Returns:
+//   1 = normal win (loser has at least 1 checker borne off)
+//   2 = gammon (loser has 0 borne off, all checkers in own home or higher)
+//   3 = backgammon (loser has 0 borne off AND checker on bar OR in winner's home)
+func DetectGammonType(g *Game) int {
+	if g.Winner == 0 {
+		return 1
+	}
+	loser := -g.Winner
+
+	// If loser has any checker borne off → normal win
+	if g.Board.OnBoardCount(loser) < CheckersPerPlayer {
+		return 1
+	}
+
+	// Backgammon: loser on bar
+	if g.Board[BarIndex]*loser > 0 {
+		return 3
+	}
+
+	// Backgammon: loser in winner's home
+	if g.Winner == Player1 {
+		// winner = white; winner's home = indices 0-5
+		// loser = black (negative); check for black checkers at 0-5
+		for i := 0; i < 6; i++ {
+			if g.Board[i] < 0 {
+				return 3
+			}
+		}
+	} else {
+		// winner = black; winner's home = indices 18-23
+		// loser = white (positive); check for white checkers at 18-23
+		for i := 18; i < 24; i++ {
+			if g.Board[i] > 0 {
+				return 3
+			}
+		}
+	}
+
+	return 2
+}
+
+───── FILE: ./internal/domain/backgammon/gammon_test.go ─────
+
+package backgammon
+
+import "testing"
+
+func TestDetectGammon_Normal(t *testing.T) {
+	g := NewGame(Player1)
+	g.Winner = Player1
+	g.Board = Board{}
+	g.Board[18] = -12
+	g.Board[BorneOffIndex] = -3
+	if DetectGammonType(g) != 1 {
+		t.Fatalf("expected normal (1), got %d", DetectGammonType(g))
+	}
+}
+
+func TestDetectGammon_Gammon(t *testing.T) {
+	g := NewGame(Player1)
+	g.Winner = Player1
+	g.Board = Board{}
+	g.Board[18] = -8
+	g.Board[23] = -7
+	if DetectGammonType(g) != 2 {
+		t.Fatalf("expected gammon (2), got %d", DetectGammonType(g))
+	}
+}
+
+func TestDetectGammon_Backgammon_Bar(t *testing.T) {
+	g := NewGame(Player1)
+	g.Winner = Player1
+	g.Board = Board{}
+	g.Board[BarIndex] = -1
+	g.Board[18] = -7
+	g.Board[23] = -7
+	if DetectGammonType(g) != 3 {
+		t.Fatalf("expected backgammon (3), got %d", DetectGammonType(g))
+	}
+}
+
+func TestDetectGammon_Backgammon_InWinnerHome(t *testing.T) {
+	g := NewGame(Player1)
+	g.Winner = Player1
+	g.Board = Board{}
+	g.Board[0] = -1
+	g.Board[18] = -7
+	g.Board[23] = -7
+	if DetectGammonType(g) != 3 {
+		t.Fatalf("expected backgammon (3), got %d", DetectGammonType(g))
+	}
+}
+
+func TestAllBorneOff_BothHaveOff(t *testing.T) {
+	// 🔒 Test OnBoardCount / AllBorneOff directly (no b[25] needed)
+	// White: 0 on board → all 15 borne off
+	// Black: 3 on board at 18 → not all borne off
+	b := Board{}
+	b[18] = -3
+
+	if !b.AllBorneOff(Player1) {
+		t.Fatalf("white should be all borne off (0 on board, got %d)", b.OnBoardCount(Player1))
+	}
+	if b.AllBorneOff(Player2) {
+		t.Fatalf("black should NOT be all borne off (has %d on board)", b.OnBoardCount(Player2))
+	}
+
+	// Verify OnBoardCount itself
+	if b.OnBoardCount(Player1) != 0 {
+		t.Fatalf("OnBoardCount(Player1) should be 0, got %d", b.OnBoardCount(Player1))
+	}
+	if b.OnBoardCount(Player2) != 3 {
+		t.Fatalf("OnBoardCount(Player2) should be 3, got %d", b.OnBoardCount(Player2))
+	}
+}
+
+───── FILE: ./internal/domain/backgammon/move.go ─────
+
+package backgammon
+
+import "errors"
+
+var (
+	ErrNotYourChecker    = errors.New("not your checker")
+	ErrNoCheckerAtPoint  = errors.New("no checker at source point")
+	ErrBlocked           = errors.New("destination is blocked")
+	ErrInvalidDirection  = errors.New("invalid direction")
+	ErrNoMatchingDie     = errors.New("no die matches this move")
+	ErrMustEnterFromBar  = errors.New("must enter checkers from bar first")
+	ErrCannotBearOff     = errors.New("cannot bear off yet")
+	ErrInvalidBearOff    = errors.New("invalid bear off")
+	ErrInvalidCoordinate = errors.New("invalid coordinate")
+)
+
+// MoveResult نتیجه‌ی یک حرکت معتبر.
+type MoveResult struct {
+	Board       Board
+	Dice        []int // تاس‌های باقی‌مانده پس از مصرف
+	Hit         bool  // آیا حریف به میله فرستاده شد؟
+	BorneOff    bool  // آیا مهره خارج شد؟
+}
+
+// ApplyMove یک حرکت را اعتبارسنجی و اعمال می‌کند.
+// player: 1 برای سفید، -1 برای سیاه
+// from: شاخص مبدأ (0-23)، یا BarIndex برای ورود از میله
+// to: شاخص مقصد (0-23)، یا -1 برای bear off
+// dice: آرایه‌ی تاس‌های موجود
+func (b Board) ApplyMove(player int, from, to int, dice []int) (*MoveResult, error) {
+	if len(dice) == 0 {
+		return nil, ErrNoMatchingDie
+	}
+
+	// بررسی میله: اگر مهره روی میله دارید، اول باید وارد کنید
+	if b[BarIndex]*player > 0 && from != BarIndex {
+		return nil, ErrMustEnterFromBar
+	}
+
+	// ورود از میله
+	if from == BarIndex {
+		return applyBarEntry(b, player, to, dice)
+	}
+
+	// bear off
+	if to == -1 {
+		return applyBearOff(b, player, from, dice)
+	}
+
+	// حرکت عادی
+	return applyRegularMove(b, player, from, to, dice)
+}
+
+func applyRegularMove(b Board, player, from, to int, dice []int) (*MoveResult, error) {
+	if from < 0 || from >= BoardSize || to < 0 || to >= BoardSize {
+		return nil, ErrInvalidCoordinate
+	}
+	// مالکیت مبدأ
+	if b[from]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	// جهت: سفید از بالا به پایین، سیاه از پایین به بالا
+	distance := to - from
+	if player == 1 && distance >= 0 {
+		return nil, ErrInvalidDirection
+	}
+	if player == -1 && distance <= 0 {
+		return nil, ErrInvalidDirection
+	}
+	absDistance := distance
+	if absDistance < 0 {
+		absDistance = -absDistance
+	}
+	// تطبیق تاس
+	dieIdx := -1
+	for i, d := range dice {
+		if d == absDistance {
+			dieIdx = i
+			break
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+	// مقصد: نمی‌توان روی ۲+ مهره حریف نشست
+	if b[to]*player < -1 {
+		return nil, ErrBlocked
+	}
+
+	// اعمال
+	newBoard := b
+	hit := false
+	if b[to]*player == -1 {
+		// ضربه: فرستادن حریف به میله
+		newBoard[to] = 0
+		if player == 1 {
+			newBoard[BarIndex]--
+		} else {
+			newBoard[BarIndex]++
+		}
+		hit = true
+	}
+	newBoard[from] -= player
+	newBoard[to] += player
+
+	newDice := removeDie(dice, dieIdx)
+	return &MoveResult{Board: newBoard, Dice: newDice, Hit: hit}, nil
+}
+
+func applyBarEntry(b Board, player, to int, dice []int) (*MoveResult, error) {
+	if b[BarIndex]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	if to < 0 || to >= BoardSize {
+		return nil, ErrInvalidCoordinate
+	}
+	// سفید وارد خانه 18-23 می‌شود، سیاه وارد 0-5
+	if player == 1 && (to < 18 || to > 23) {
+		return nil, ErrInvalidCoordinate
+	}
+	if player == -1 && (to < 0 || to > 5) {
+		return nil, ErrInvalidCoordinate
+	}
+	// فاصله = تاس
+		// فاصله = تاس
+	// سفید: die = 24 - to (چون to = 24 - die)
+	// سیاه: die = to + 1 (چون to = die - 1)
+	var absDistance int
+	if player == 1 {
+		absDistance = 24 - to
+	} else {
+		absDistance = to + 1
+	}
+	
+	dieIdx := -1
+	for i, d := range dice {
+		if d == absDistance {
+			dieIdx = i
+			break
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+	if b[to]*player < -1 {
+		return nil, ErrBlocked
+	}
+
+	newBoard := b
+	hit := false
+	if b[to]*player == -1 {
+		newBoard[to] = 0
+		if player == 1 {
+			newBoard[BarIndex]--
+		} else {
+			newBoard[BarIndex]++
+		}
+		hit = true
+	}
+	newBoard[BarIndex] -= player
+	newBoard[to] += player
+
+	return &MoveResult{Board: newBoard, Dice: removeDie(dice, dieIdx), Hit: hit}, nil
+}
+
+func applyBearOff(b Board, player, from int, dice []int) (*MoveResult, error) {
+	if !b.AllInHome(player) {
+		return nil, ErrCannotBearOff
+	}
+	if b[from]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	// بررسی اینکه from در محدوده‌ی خانه‌ی خودی باشد
+	if player == 1 && from >= 6 {
+		return nil, ErrInvalidBearOff
+	}
+	if player == -1 && from < 18 {
+		return nil, ErrInvalidBearOff
+	}
+
+	// فاصله‌ی دقیق یا بالاتر از تاس (اگر بالاترین مهره در آن نقطه باشد)
+	var exactDistance int
+	if player == 1 {
+		exactDistance = from + 1
+	} else {
+		exactDistance = 24 - from
+	}
+
+	dieIdx := -1
+	for i, d := range dice {
+		if d == exactDistance {
+			dieIdx = i
+			break
+		}
+	}
+	// اگر تاس دقیق نبود، از تاس بالاتر می‌توان استفاده کرد اگر بالاترین مهره باشد
+	if dieIdx == -1 {
+		// بررسی اینکه آیا from بالاترین مهره است
+		isHighest := true
+		if player == 1 {
+			for i := 0; i < from; i++ {
+				if b[i] > 0 {
+					isHighest = false
+					break
+				}
+			}
+		} else {
+			for i := from + 1; i < BoardSize; i++ {
+				if b[i] < 0 {
+					isHighest = false
+					break
+				}
+			}
+		}
+		if isHighest {
+			for i, d := range dice {
+				if d > exactDistance {
+					dieIdx = i
+					break
+				}
+			}
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+
+	newBoard := b
+	newBoard[from] -= player
+	newBoard[BorneOffIndex] += player
+
+	return &MoveResult{Board: newBoard, Dice: removeDie(dice, dieIdx), BorneOff: true}, nil
+}
+
+func removeDie(dice []int, idx int) []int {
+	if idx < 0 || idx >= len(dice) {
+		return dice
+	}
+	result := make([]int, 0, len(dice)-1)
+	result = append(result, dice[:idx]...)
+	result = append(result, dice[idx+1:]...)
+	return result
+}
+
+───── FILE: ./internal/match/handler.go ─────
+
+package match
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+	"github.com/akftes/nakama_server/internal/domain/backgammon"
+	"github.com/akftes/nakama_server/internal/security"
+	"github.com/akftes/nakama_server/internal/transport"
+)
+
+const ModuleName = "backgammon"
+
+type matchState struct {
+	Presences      map[string]runtime.Presence
+	PlayerIDs      []string
+	Game           *backgammon.Game
+	BetAmount      int64
+	Winner         string
+	Settled        bool
+	RateLimiter    *security.RateLimiter
+	MatchID        string
+	DisconnectedAt map[string]int64
+	TurnStartedAt  int64
+	AutoPassStreak map[string]int
+	StartedAt      int64
+	EndReason      string
+	GammonType     int
+	MatchCreatedAt int64
+}
+
+func (s *matchState) playerOf(userID string) int {
+	if len(s.PlayerIDs) > 0 && userID == s.PlayerIDs[0] {
+		return backgammon.Player1
+	}
+	if len(s.PlayerIDs) > 1 && userID == s.PlayerIDs[1] {
+		return backgammon.Player2
+	}
+	return 0
+}
+
+func (s *matchState) userIDOf(player int) string {
+	if player == backgammon.Player1 && len(s.PlayerIDs) > 0 {
+		return s.PlayerIDs[0]
+	}
+	if player == backgammon.Player2 && len(s.PlayerIDs) > 1 {
+		return s.PlayerIDs[1]
+	}
+	return ""
+}
+
+func Register(initializer runtime.Initializer) error {
+	return initializer.RegisterMatch(ModuleName, func(
+		ctx context.Context,
+		logger runtime.Logger,
+		db *sql.DB,
+		nk runtime.NakamaModule,
+	) (runtime.Match, error) {
+		return &backgammonMatch{}, nil
+	})
+}
+
+type backgammonMatch struct{}
+
+func (m *backgammonMatch) MatchInit(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	params map[string]interface{},
+) (interface{}, int, string) {
+	betAmount := int64(0)
+	if v, ok := params["bet_amount"]; ok {
+		switch val := v.(type) {
+		case float64:
+			betAmount = int64(val)
+		case int64:
+			betAmount = val
+		}
+	}
+
+	idempotencyKey, _ := params["idempotency"].(string)
+	playerA, _ := params["player_a"].(string)
+	playerB, _ := params["player_b"].(string)
+
+	playerIDs := []string{}
+	if playerA != "" && playerB != "" {
+		playerIDs = []string{playerA, playerB}
+	}
+
+	state := &matchState{
+		Presences:      make(map[string]runtime.Presence),
+		PlayerIDs:      playerIDs,
+		DisconnectedAt: make(map[string]int64),
+		AutoPassStreak: make(map[string]int),
+		BetAmount:      betAmount,
+		RateLimiter:    security.NewRateLimiter(10, 20),
+		GammonType:     1,
+		MatchCreatedAt: time.Now().Unix(),
+	}
+
+	label := ModuleName
+	if idempotencyKey != "" {
+		label = fmt.Sprintf("%s idempotency:%s", ModuleName, idempotencyKey)
+	}
+
+	return state, config.MatchTickRate, label
+}
+
+func (m *backgammonMatch) MatchJoinAttempt(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presence runtime.Presence,
+	metadata map[string]string,
+) (interface{}, bool, string) {
+	s := state.(*matchState)
+	userID := presence.GetUserId()
+
+	if len(s.PlayerIDs) > 0 {
+		if contains(s.PlayerIDs, userID) {
+			return s, true, ""
+		}
+		return s, false, "not a matched player"
+	}
+
+	if s.Game != nil {
+		return s, false, "game already started"
+	}
+	if len(s.Presences) >= 2 {
+		return s, false, "match is full"
+	}
+	return s, true, ""
+}
+
+func (m *backgammonMatch) MatchJoin(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presences []runtime.Presence,
+) interface{} {
+	s := state.(*matchState)
+	if mid, ok := ctx.Value(runtime.RUNTIME_CTX_MATCH_ID).(string); ok {
+		s.MatchID = mid
+	}
+	for _, p := range presences {
+		userID := p.GetUserId()
+		s.Presences[userID] = p
+		delete(s.DisconnectedAt, userID)
+		if !contains(s.PlayerIDs, userID) {
+			s.PlayerIDs = append(s.PlayerIDs, userID)
+		}
+		logger.Info("Player %s joined match", userID)
+	}
+
+	if len(s.Presences) == 2 && s.Game == nil {
+		first := backgammon.Player1
+		if rand.Intn(2) == 0 {
+			first = backgammon.Player2
+		}
+		s.Game = backgammon.NewGame(first)
+		s.TurnStartedAt = time.Now().Unix()
+		s.StartedAt = time.Now().Unix()
+		s.GammonType = 1
+
+		startData := transport.GameStartData{
+			PlayerIDs:   s.PlayerIDs,
+			CurrentTurn: s.userIDOf(first),
+			Board:       [26]int(s.Game.Board),
+			BetAmount:   s.BetAmount,
+			CubeValue:   s.Game.CubeValue,
+			CubeOwner:   s.userIDOf(s.Game.CubeOwner),
+		}
+		data, _ := transport.Encode(&transport.ServerMessage{
+			Type: "game_start",
+			Data: startData,
+		})
+		dispatcher.BroadcastMessage(config.OpGameStart, data, nil, nil, true)
+		logger.Info("Game started. First turn: %s, cube: %d (owner=%d), timer: %ds",
+			s.userIDOf(first), s.Game.CubeValue, s.Game.CubeOwner, config.TurnTimerSeconds)
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchLeave(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presences []runtime.Presence,
+) interface{} {
+	s := state.(*matchState)
+
+	for _, p := range presences {
+		userID := p.GetUserId()
+		delete(s.Presences, userID)
+		s.RateLimiter.Cleanup(userID)
+
+		if s.Game == nil || s.Game.Winner != 0 || s.Settled {
+			logger.Info("Player %s left match (game over)", userID)
+			continue
+		}
+
+		s.DisconnectedAt[userID] = time.Now().Unix()
+		logger.Info("Player %s disconnected (grace %ds)", userID, config.DisconnectGraceSeconds)
+
+		data, _ := transport.Encode(&transport.ServerMessage{
+			Type: "player_disconnected",
+			Data: map[string]interface{}{
+				"user_id":       userID,
+				"grace_seconds": config.DisconnectGraceSeconds,
+			},
+		})
+		dispatcher.BroadcastMessage(config.OpPlayerDisconnected, data, nil, nil, true)
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchLoop(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	messages []runtime.MatchData,
+) interface{} {
+	s := state.(*matchState)
+
+	// Pre-game timeout
+	if s.Game == nil && s.BetAmount > 0 && !s.Settled && s.MatchCreatedAt > 0 && len(s.PlayerIDs) >= 2 {
+		elapsed := time.Now().Unix() - s.MatchCreatedAt
+		if elapsed >= int64(config.PreGameGraceSeconds) {
+			logger.Info("Pre-game timeout (%ds): refunding bet=%d, players=%v",
+				elapsed, s.BetAmount, s.PlayerIDs)
+			m.refundOnPreGameTimeout(ctx, nk, s, logger)
+
+			if len(s.Presences) > 0 {
+				data, _ := transport.Encode(&transport.ServerMessage{
+					Type: "game_ended",
+					Data: transport.GameEndedData{
+						Winner:     "",
+						Reason:     "pregame_timeout",
+						CubeValue:  1,
+						GammonType: 1,
+					},
+				})
+				dispatcher.BroadcastMessage(config.OpGameEnded, data, nil, nil, true)
+			}
+		}
+	}
+
+	// Grace period check
+	now := time.Now().Unix()
+	for userID, ts := range s.DisconnectedAt {
+		if now-ts >= config.DisconnectGraceSeconds {
+			logger.Info("Grace expired for %s → forfeit", userID)
+			m.forfeitOnDisconnect(ctx, nk, dispatcher, s, logger, userID)
+			delete(s.DisconnectedAt, userID)
+		}
+	}
+
+	// Turn timer check
+	if s.Game != nil && s.Game.Winner == 0 && s.TurnStartedAt > 0 {
+		now = time.Now().Unix()
+		timerExpired := now-s.TurnStartedAt >= int64(config.TurnTimerSeconds)
+
+		if s.Game.DoubleOffered != 0 {
+			responderPlayer := -s.Game.DoubleOffered
+			responderID := s.userIDOf(responderPlayer)
+			if responderID != "" && timerExpired {
+				if _, connected := s.Presences[responderID]; connected {
+					logger.Info("Double response timeout for %s → auto-drop", responderID)
+					m.handleDoubleTimeout(ctx, nk, dispatcher, s, logger, responderID)
+				}
+			}
+		} else {
+			currentID := s.userIDOf(s.Game.CurrentTurn)
+			if currentID != "" && timerExpired {
+				if _, connected := s.Presences[currentID]; connected {
+					logger.Info("Turn timeout for %s → auto-pass/forfeit", currentID)
+					m.handleTurnTimeout(ctx, nk, dispatcher, s, logger, currentID)
+				}
+			}
+		}
+	}
+
+	// Retry settlement
+	if s.Game != nil && s.Game.Winner != 0 && !s.Settled && s.Winner != "" {
+		logger.Info("Retrying settlement (match=%s)", s.MatchID)
+		m.settle(ctx, nk, logger, s)
+	}
+
+	for _, msg := range messages {
+		userID := msg.GetUserId()
+
+		cm, err := transport.DecodeClientMessage(msg.GetData())
+		if err != nil {
+			logger.Warn("Invalid message from %s: %v", userID, err)
+			continue
+		}
+
+		_, hasPresence := s.Presences[userID]
+		if !hasPresence && cm.Action != transport.ActionForfeit {
+			continue
+		}
+		if !hasPresence {
+			logger.Info("Allowing forfeit from disconnected user %s", userID)
+		}
+
+		if !s.RateLimiter.Allow(userID) {
+			logger.Warn("Rate limit exceeded for user %s", userID)
+			continue
+		}
+
+		if s.Game == nil || s.Game.Winner != 0 {
+			continue
+		}
+
+		player := s.playerOf(userID)
+		if player == 0 {
+			continue
+		}
+
+		var sender runtime.Presence
+		if p, ok := s.Presences[userID]; ok {
+			sender = p
+		}
+
+		switch cm.Action {
+		case transport.ActionRollDice:
+			m.handleRollDice(dispatcher, s, logger, player, userID, sender)
+		case transport.ActionMovePiece:
+			m.handleMove(ctx, nk, dispatcher, s, logger, player, userID, sender, cm.Data)
+		case transport.ActionForfeit:
+			m.handleForfeit(ctx, nk, dispatcher, s, logger, player, userID)
+		case transport.ActionUndoMove:
+			m.handleUndo(dispatcher, s, logger, player, userID, sender)
+		case transport.ActionOfferDouble:
+			// 🔒 UPDATED: pass ctx, nk for balance checks
+			m.handleOfferDouble(ctx, nk, dispatcher, s, logger, player, userID, sender)
+		case transport.ActionAcceptDouble:
+			m.handleAcceptDouble(ctx, nk, dispatcher, s, logger, player, userID, sender)
+		case transport.ActionDropDouble:
+			m.handleDropDouble(ctx, nk, dispatcher, s, logger, player, userID, sender)
+		case transport.ActionChat:
+			m.handleChat(dispatcher, s, logger, userID, sender, cm.Data)
+		}
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchTerminate(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	graceSeconds int,
+) interface{} {
+	s := state.(*matchState)
+	logger.Info("Match terminating gracefully (grace=%ds)", graceSeconds)
+
+	if s.BetAmount > 0 && s.Game != nil && s.Game.Winner == 0 && !s.Settled && len(s.PlayerIDs) >= 2 {
+		refundKey := "abort:" + s.MatchID
+		payload, _ := json.Marshal(map[string]interface{}{
+			"reason": "server_shutdown", "bet": s.BetAmount,
+		})
+		_, _, err := nk.MultiUpdate(
+			ctx, nil,
+			[]*runtime.StorageWrite{
+				{
+					Collection: "match_settlements", Key: refundKey,
+					UserID: "", Value: string(payload),
+					Version: "*", PermissionRead: 0, PermissionWrite: 0,
+				},
+			},
+			nil,
+			[]*runtime.WalletUpdate{
+				{UserID: s.PlayerIDs[0], Changeset: map[string]int64{"coins": s.BetAmount},
+					Metadata: map[string]interface{}{"reason": "backgammon_abort_refund"}},
+				{UserID: s.PlayerIDs[1], Changeset: map[string]int64{"coins": s.BetAmount},
+					Metadata: map[string]interface{}{"reason": "backgammon_abort_refund"}},
+			},
+			true,
+		)
+		if err != nil {
+			logger.Error("CRITICAL: abort refund failed: %v", err)
+		} else {
+			s.Settled = true
+		}
+	}
+	return s
+}
+
+func (m *backgammonMatch) MatchSignal(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	data string,
+) (interface{}, string) {
+	return state, ""
+}
+
+func (m *backgammonMatch) handleRollDice(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+	if s.Game.DoubleOffered != 0 {
+		m.sendError(dispatcher, logger, sender, "waiting_double_response", "Waiting for double response")
+		return
+	}
+	dice, err := s.Game.RollDice()
+	if err != nil {
+		m.sendError(dispatcher, logger, sender, "cannot_roll", err.Error())
+		return
+	}
+
+	noMoves := !s.Game.HasMovesLeft()
+	if noMoves {
+		s.AutoPassStreak[userID] = 0
+		s.Game.EndTurn()
+		s.TurnStartedAt = time.Now().Unix()
+		logger.Info("Player %s rolled %v but has no valid moves → auto-pass", userID, dice)
+	}
+
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "dice_rolled",
+		Data: transport.DiceRolledData{
+			Dice:     dice,
+			NextTurn: s.userIDOf(s.Game.CurrentTurn),
+			Roller:   userID,
+			NoMoves:  noMoves,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpDiceRolled, data, nil, nil, true)
+	logger.Info("Player %s rolled: %v (next_turn=%s, no_moves=%v)",
+		userID, dice, s.userIDOf(s.Game.CurrentTurn), noMoves)
+}
+
+func (m *backgammonMatch) handleMove(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+	raw json.RawMessage,
+) {
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+	if len(s.Game.Dice) == 0 {
+		m.sendError(dispatcher, logger, sender, "no_dice", "Roll dice first")
+		return
+	}
+	var data transport.MovePieceData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		m.sendError(dispatcher, logger, sender, "invalid_data", "Malformed move")
+		return
+	}
+	result, err := s.Game.ApplyMove(player, data.From, data.To)
+	if err != nil {
+		m.sendError(dispatcher, logger, sender, "invalid_move", err.Error())
+		return
+	}
+
+	if s.Game.Winner != 0 {
+		s.Winner = userID
+		s.EndReason = "backgammon"
+		s.GammonType = backgammon.DetectGammonType(s.Game)
+		m.broadcastGameEnd(dispatcher, s, logger, "backgammon")
+		m.settle(ctx, nk, logger, s)
+		return
+	}
+
+	if len(s.Game.Dice) == 0 || !s.Game.HasMovesLeft() {
+		s.AutoPassStreak[userID] = 0
+		s.Game.EndTurn()
+		s.TurnStartedAt = time.Now().Unix()
+	}
+
+	canUndo := s.Game.CanUndo(player)
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "move_applied",
+		Data: transport.MoveAppliedData{
+			From:     data.From,
+			To:       data.To,
+			DieUsed:  0,
+			Board:    [26]int(result.Board),
+			NextTurn: s.userIDOf(s.Game.CurrentTurn),
+			CanUndo:  canUndo,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpMoveApplied, dataOut, nil, nil, true)
+}
+
+func (m *backgammonMatch) handleUndo(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if s.Game == nil {
+		m.sendError(dispatcher, logger, sender, "no_game", "Game not started")
+		return
+	}
+	if s.Game.Winner != 0 {
+		m.sendError(dispatcher, logger, sender, "game_over", "Game is over")
+		return
+	}
+	if s.Game.LastMove == nil || s.Game.LastMove.Player != player {
+		m.sendError(dispatcher, logger, sender, "no_move", "You have no move to undo")
+		return
+	}
+	if s.Game.LastMove.Hit || s.Game.LastMove.BorneOff {
+		m.sendError(dispatcher, logger, sender, "cannot_undo",
+			"Cannot undo a hit or bear-off move")
+		return
+	}
+	if len(s.Game.Dice) == 0 {
+		m.sendError(dispatcher, logger, sender, "cannot_undo",
+			"Cannot undo: both dice already used")
+		return
+	}
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+
+	entry, err := s.Game.UndoMove(player)
+	if err != nil {
+		m.sendError(dispatcher, logger, sender, "cannot_undo", err.Error())
+		return
+	}
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "move_undone",
+		Data: transport.MoveUndoneData{
+			From:     entry.From,
+			To:       entry.To,
+			Board:    [26]int(s.Game.Board),
+			Dice:     s.Game.Dice,
+			NextTurn: s.userIDOf(s.Game.CurrentTurn),
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpMoveUndone, dataOut, nil, nil, true)
+	logger.Info("Player %s undid move %d→%d, dice=%v", userID, entry.From, entry.To, s.Game.Dice)
+}
+
+// 🔒 checkBalanceForDouble — بررسی موجودی برای دوبل
+// initialCoins = wallet[coins] + betAmount (چون bet در matchmaking کسر شده)
+// requiredInitial = bet × newCube × gammon_max
+func checkBalanceForDouble(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	userID string,
+	betAmount, requiredInitial int64,
+) (int64, error) {
+	acct, err := nk.AccountGetId(ctx, userID)
+	if err != nil {
+		return 0, fmt.Errorf("account lookup: %w", err)
+	}
+	var wallet map[string]int64
+	if acct.Wallet != "" {
+		_ = json.Unmarshal([]byte(acct.Wallet), &wallet)
+	}
+	initialCoins := wallet["coins"] + betAmount
+	if initialCoins < requiredInitial {
+		return initialCoins, fmt.Errorf("insufficient: %d < %d", initialCoins, requiredInitial)
+	}
+	return initialCoins, nil
+}
+
+// 🔒 UPDATED: handleOfferDouble — چک موجودی هر دو بازیکن
+func (m *backgammonMatch) handleOfferDouble(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if s.Game == nil {
+		m.sendError(dispatcher, logger, sender, "no_game", "Game not started")
+		return
+	}
+	if s.Game.Winner != 0 {
+		m.sendError(dispatcher, logger, sender, "game_over", "Game is over")
+		return
+	}
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+	if !s.Game.CanOfferDouble(player) {
+		m.sendError(dispatcher, logger, sender, "cannot_double",
+			"Cannot offer double: dice already rolled, or cube not owned, or pending offer")
+		return
+	}
+
+	// 🔒 چک موجودی: هم پیشنهاددهنده، هم حریف باید بتوانند cube جدید را پوشش دهند
+	// worst-case = bet × newCube × gammon_max(3)
+	if s.BetAmount > 0 {
+		newCube := s.Game.CubeValue * 2
+		requiredInitial := s.BetAmount * int64(newCube) * config.GammonMaxMultiplier
+
+		// ۱) چک پیشنهاددهنده
+		if initial, err := checkBalanceForDouble(ctx, nk, userID, s.BetAmount, requiredInitial); err != nil {
+			logger.Warn("Offerer %s insufficient: %v (initial=%d, req=%d)",
+				userID, err, initial, requiredInitial)
+			m.sendError(dispatcher, logger, sender, "insufficient_balance_for_double",
+				"Not enough balance to offer this double")
+			return
+		}
+
+		// ۲) 🔒 چک حریف (UX: هر دو باید کفایت کنند)
+		opponentPlayer := -player
+		opponentID := s.userIDOf(opponentPlayer)
+		if opponentID != "" {
+			if oppInitial, oppErr := checkBalanceForDouble(ctx, nk, opponentID, s.BetAmount, requiredInitial); oppErr != nil {
+				logger.Warn("Opponent %s cannot afford double by %s: %v (initial=%d, req=%d)",
+					opponentID, userID, oppErr, oppInitial, requiredInitial)
+				m.sendError(dispatcher, logger, sender, "opponent_insufficient_balance",
+					"Opponent doesn't have enough balance for this double")
+				return
+			}
+		}
+	}
+
+	if err := s.Game.OfferDouble(player); err != nil {
+		m.sendError(dispatcher, logger, sender, "cannot_double", err.Error())
+		return
+	}
+	s.TurnStartedAt = time.Now().Unix()
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "double_offered",
+		Data: transport.DoubleOfferedData{
+			OfferedBy: userID,
+			CubeValue: s.Game.CubeValue,
+			NewValue:  s.Game.CubeValue * 2,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpDoubleOffered, dataOut, nil, nil, true)
+	logger.Info("Player %s offered double (current=%d, new=%d)",
+		userID, s.Game.CubeValue, s.Game.CubeValue*2)
+}
+
+// 🔒 UPDATED: handleAcceptDouble — defense-in-depth (offer already validated both)
+func (m *backgammonMatch) handleAcceptDouble(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if s.Game == nil {
+		m.sendError(dispatcher, logger, sender, "no_game", "Game not started")
+		return
+	}
+	if s.Game.Winner != 0 {
+		m.sendError(dispatcher, logger, sender, "game_over", "Game is over")
+		return
+	}
+	if s.Game.DoubleOffered == 0 {
+		m.sendError(dispatcher, logger, sender, "no_double_offered", "No double offer pending")
+		return
+	}
+	if s.Game.DoubleOffered == player {
+		m.sendError(dispatcher, logger, sender, "cannot_accept_own", "You can't accept your own double")
+		return
+	}
+
+	// 🔒 چک موجودی پذیرنده (defense-in-depth)
+	if s.BetAmount > 0 {
+		newCube := s.Game.CubeValue * 2
+		requiredInitial := s.BetAmount * int64(newCube) * config.GammonMaxMultiplier
+		if initial, err := checkBalanceForDouble(ctx, nk, userID, s.BetAmount, requiredInitial); err != nil {
+			logger.Warn("Accepter %s insufficient: %v (initial=%d, req=%d)",
+				userID, err, initial, requiredInitial)
+			m.sendError(dispatcher, logger, sender, "insufficient_balance_for_double",
+				"Not enough balance to accept this double. You may drop.")
+			return
+		}
+	}
+
+	if err := s.Game.AcceptDouble(player); err != nil {
+		m.sendError(dispatcher, logger, sender, "cannot_accept", err.Error())
+		return
+	}
+	s.TurnStartedAt = time.Now().Unix()
+	s.AutoPassStreak[userID] = 0
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "double_accepted",
+		Data: transport.DoubleAcceptedData{
+			AcceptedBy: userID,
+			CubeValue:  s.Game.CubeValue,
+			CubeOwner:  s.userIDOf(s.Game.CubeOwner),
+			NextTurn:   s.userIDOf(s.Game.CurrentTurn),
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpDoubleAccepted, dataOut, nil, nil, true)
+	logger.Info("Player %s accepted double. Cube value=%d, owner=%s",
+		userID, s.Game.CubeValue, s.userIDOf(s.Game.CubeOwner))
+}
+
+func (m *backgammonMatch) handleDropDouble(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if s.Game == nil {
+		m.sendError(dispatcher, logger, sender, "no_game", "Game not started")
+		return
+	}
+	if s.Game.Winner != 0 {
+		m.sendError(dispatcher, logger, sender, "game_over", "Game is over")
+		return
+	}
+	if s.Game.DoubleOffered == 0 {
+		m.sendError(dispatcher, logger, sender, "no_double_offered", "No double offer pending")
+		return
+	}
+	if s.Game.DoubleOffered == player {
+		m.sendError(dispatcher, logger, sender, "cannot_drop_own", "You can't drop your own double")
+		return
+	}
+
+	winner, cubeValue, err := s.Game.DropDouble(player)
+	if err != nil {
+		m.sendError(dispatcher, logger, sender, "cannot_drop", err.Error())
+		return
+	}
+
+	s.Winner = s.userIDOf(winner)
+	s.EndReason = "double_drop"
+	s.GammonType = 1
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "game_ended",
+		Data: transport.GameEndedData{
+			Winner:     s.Winner,
+			Reason:     "double_drop",
+			CubeValue:  cubeValue,
+			GammonType: 1,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpGameEnded, dataOut, nil, nil, true)
+	logger.Info("Player %s dropped double. Winner: %s, at cube value %d",
+		userID, s.Winner, cubeValue)
+
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) handleForfeit(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+) {
+	opponent := backgammon.Player1
+	if player == backgammon.Player1 {
+		opponent = backgammon.Player2
+	}
+	s.Winner = s.userIDOf(opponent)
+	s.Game.Winner = opponent
+	s.EndReason = "forfeit"
+	s.GammonType = 1
+	m.broadcastGameEnd(dispatcher, s, logger, "forfeit")
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) handleTurnTimeout(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	userID string,
+) {
+	player := s.playerOf(userID)
+	if player == 0 {
+		return
+	}
+
+	s.AutoPassStreak[userID]++
+	streak := s.AutoPassStreak[userID]
+
+	if streak >= config.MaxConsecutiveAutoPass {
+		opponentPlayer := -player
+		s.Winner = s.userIDOf(opponentPlayer)
+		s.Game.Winner = opponentPlayer
+		s.EndReason = "turn_timeout"
+		s.GammonType = 1
+		m.broadcastGameEnd(dispatcher, s, logger, "turn_timeout")
+		m.settle(ctx, nk, logger, s)
+		logger.Info("Player %s hit %d consecutive turn timeouts → auto-forfeit (winner: %s)",
+			userID, streak, s.Winner)
+		return
+	}
+
+	s.Game.EndTurn()
+	s.TurnStartedAt = time.Now().Unix()
+
+	logger.Info("Turn timeout for %s → auto-pass (streak=%d/%d)",
+		userID, streak, config.MaxConsecutiveAutoPass)
+
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "turn_timed_out",
+		Data: transport.TurnTimedOutData{
+			TimedOutUser:   userID,
+			NextTurn:       s.userIDOf(s.Game.CurrentTurn),
+			AutoPassStreak: streak,
+			MaxAutoPass:    config.MaxConsecutiveAutoPass,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpTurnTimedOut, data, nil, nil, true)
+}
+
+func (m *backgammonMatch) handleDoubleTimeout(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	responderID string,
+) {
+	player := s.playerOf(responderID)
+	if player == 0 {
+		return
+	}
+	winner, cubeValue, err := s.Game.DropDouble(player)
+	if err != nil {
+		logger.Warn("Double timeout drop failed: %v", err)
+		return
+	}
+	s.Winner = s.userIDOf(winner)
+	s.EndReason = "double_timeout"
+	s.GammonType = 1
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "game_ended",
+		Data: transport.GameEndedData{
+			Winner:     s.Winner,
+			Reason:     "double_timeout",
+			CubeValue:  cubeValue,
+			GammonType: 1,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpGameEnded, dataOut, nil, nil, true)
+	logger.Info("Double auto-dropped by %s (timeout). Winner: %s, cube: %d",
+		responderID, s.Winner, cubeValue)
+
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) forfeitOnDisconnect(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	disconnectedUserID string,
+) {
+	if s.Settled || s.Game == nil || s.Game.Winner != 0 {
+		return
+	}
+	disconnectedPlayer := s.playerOf(disconnectedUserID)
+	if disconnectedPlayer == 0 {
+		return
+	}
+	var winnerPlayer int
+	if disconnectedPlayer == backgammon.Player1 {
+		winnerPlayer = backgammon.Player2
+	} else {
+		winnerPlayer = backgammon.Player1
+	}
+	s.Winner = s.userIDOf(winnerPlayer)
+	s.Game.Winner = winnerPlayer
+	s.EndReason = "disconnect"
+	s.GammonType = 1
+	m.broadcastGameEnd(dispatcher, s, logger, "disconnect")
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) refundOnPreGameTimeout(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	s *matchState,
+	logger runtime.Logger,
+) {
+	if s.Settled || s.BetAmount <= 0 || len(s.PlayerIDs) < 2 {
+		return
+	}
+	refundKey := "pregame:" + s.MatchID
+	payload, _ := json.Marshal(map[string]interface{}{
+		"reason": "pregame_timeout", "bet": s.BetAmount,
+	})
+	_, _, err := nk.MultiUpdate(
+		ctx, nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection: "match_settlements", Key: refundKey,
+				UserID: "", Value: string(payload),
+				Version: "*", PermissionRead: 0, PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{UserID: s.PlayerIDs[0], Changeset: map[string]int64{"coins": s.BetAmount},
+				Metadata: map[string]interface{}{"reason": "backgammon_pregame_refund"}},
+			{UserID: s.PlayerIDs[1], Changeset: map[string]int64{"coins": s.BetAmount},
+				Metadata: map[string]interface{}{"reason": "backgammon_pregame_refund"}},
+		},
+		true,
+	)
+	if err != nil {
+		logger.Warn("Pre-game refund failed: %v", err)
+		return
+	}
+	s.Settled = true
+	logger.Info("Pre-game refund complete: match=%s, bet=%d, players=%v",
+		s.MatchID, s.BetAmount, s.PlayerIDs)
+}
+
+func (m *backgammonMatch) broadcastGameEnd(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	reason string,
+) {
+	cubeValue := 1
+	if s.Game != nil && s.Game.CubeValue > 0 {
+		cubeValue = s.Game.CubeValue
+	}
+	gammonType := s.GammonType
+	if gammonType < 1 {
+		gammonType = 1
+	}
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "game_ended",
+		Data: transport.GameEndedData{
+			Winner:     s.Winner,
+			Reason:     reason,
+			CubeValue:  cubeValue,
+			GammonType: gammonType,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpGameEnded, data, nil, nil, true)
+	logger.Info("Game ended. Winner: %s, Reason: %s, Cube: %d, Gammon: %d",
+		s.Winner, reason, cubeValue, gammonType)
+}
+
+func (m *backgammonMatch) sendError(
+	dispatcher runtime.MatchDispatcher,
+	logger runtime.Logger,
+	sender runtime.Presence,
+	code, message string,
+) {
+	if sender == nil {
+		return
+	}
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "error",
+		Data: transport.ErrorData{Code: code, Message: message},
+	})
+	dispatcher.BroadcastMessage(config.OpError, data, []runtime.Presence{sender}, nil, true)
+}
+
+func (m *backgammonMatch) handleChat(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	userID string,
+	sender runtime.Presence,
+	raw json.RawMessage,
+) {
+	var data transport.ChatActionData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return
+	}
+	text := data.Text
+	if len(text) == 0 || len(text) > 200 {
+		return
+	}
+	senderName := ""
+	if sender != nil {
+		senderName = sender.GetUsername()
+	}
+	out, _ := transport.Encode(&transport.ServerMessage{
+		Type: "chat_message",
+		Data: transport.ChatMessageData{
+			SenderID:   userID,
+			SenderName: senderName,
+			Text:       text,
+			Timestamp:  time.Now().Unix(),
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpChatMessage, out, nil, nil, true)
+	logger.Info("Chat from %s: %q", userID, text)
+}
+
+func (m *backgammonMatch) settle(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	logger runtime.Logger,
+	s *matchState,
+) {
+	if s.Settled || nk == nil || s.Winner == "" {
+		return
+	}
+
+	var loserID string
+	if len(s.PlayerIDs) >= 2 {
+		if s.Winner == s.PlayerIDs[0] {
+			loserID = s.PlayerIDs[1]
+		} else {
+			loserID = s.PlayerIDs[0]
+		}
+	}
+
+	cubeValue := 1
+	if s.Game != nil && s.Game.CubeValue > 0 {
+		cubeValue = s.Game.CubeValue
+	}
+
+	gammonType := s.GammonType
+	if gammonType < 1 {
+		gammonType = 1
+	}
+
+	reason := s.EndReason
+	if reason == "" {
+		reason = "unknown"
+	}
+
+	effective := s.BetAmount * int64(cubeValue) * int64(gammonType)
+
+	// 🔒 SAFETY NET: اگر بازنده نتواند بپردازد، cap کن
+	if loserID != "" && s.BetAmount > 0 && effective > s.BetAmount {
+		loserPayment := effective - s.BetAmount
+		acct, err := nk.AccountGetId(ctx, loserID)
+		if err == nil {
+			var w map[string]int64
+			if acct.Wallet != "" {
+				_ = json.Unmarshal([]byte(acct.Wallet), &w)
+			}
+			avail := w["coins"]
+			if avail < loserPayment {
+				logger.Warn("SAFETY NET: capping loser payment for %s: %d → %d",
+					loserID, loserPayment, avail)
+				effective = s.BetAmount + avail
+			}
+		}
+	}
+
+	endedAt := time.Now().Unix()
+	historyWrites := buildHistoryWrites(
+		s.MatchID, s.Winner, loserID,
+		s.BetAmount, cubeValue, gammonType, reason,
+		s.StartedAt, endedAt, effective,
+	)
+
+	if err := settleIdempotent(ctx, logger, nk,
+		s.MatchID, s.Winner, loserID,
+		s.BetAmount, cubeValue, gammonType, reason,
+		effective,
+		historyWrites,
+	); err != nil {
+		logger.Warn("Settlement failed (match=%s), will retry: %v", s.MatchID, err)
+		return
+	}
+	s.Settled = true
+	logger.Info("Settlement complete: match=%s, winner=%s, effective=%d, cube=%d, gammon=%d",
+		s.MatchID, s.Winner, effective, cubeValue, gammonType)
+
+	if s.BetAmount > 0 && s.Winner != "" {
+		if _, err := nk.LeaderboardRecordWrite(
+			ctx,
+			"backgammon_wins",
+			s.Winner,
+			"",
+			1,
+			0,
+			nil,
+			nil,
+		); err != nil {
+			logger.Warn("Leaderboard wins update failed: %v", err)
+		} else {
+			logger.Info("Leaderboard updated: user=%s (+1)", s.Winner)
+		}
+	}
+}
+
+func contains(slice []string, item string) bool {
+	for _, s := range slice {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
+───── FILE: ./internal/match/history.go ─────
+
+package match
+
+import (
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const historyCollection = "match_history"
+
+// buildHistoryWrites — effective مقدار واقعیِ برد/باخت است (ممکن است cap شده باشد).
+func buildHistoryWrites(
+	matchID, winnerID, loserID string,
+	betAmount int64,
+	cubeValue int,
+	gammonType int,
+	reason string,
+	startedAt int64,
+	endedAt int64,
+	effective int64,
+) []*runtime.StorageWrite {
+	if gammonType < 1 {
+		gammonType = 1
+	}
+	if cubeValue < 1 {
+		cubeValue = 1
+	}
+	winnerDelta := effective
+	loserDelta := -effective
+
+	duration := endedAt - startedAt
+	if duration < 0 {
+		duration = 0
+	}
+
+	winnerHistory := map[string]interface{}{
+		"match_id":    matchID,
+		"opponent_id": loserID,
+		"won":         true,
+		"bet":         betAmount,
+		"cube_value":  cubeValue,
+		"gammon_type": gammonType,
+		"reason":      reason,
+		"delta_coins": winnerDelta,
+		"duration_s":  duration,
+		"ended_at":    endedAt,
+	}
+	loserHistory := map[string]interface{}{
+		"match_id":    matchID,
+		"opponent_id": winnerID,
+		"won":         false,
+		"bet":         betAmount,
+		"cube_value":  cubeValue,
+		"gammon_type": gammonType,
+		"reason":      reason,
+		"delta_coins": loserDelta,
+		"duration_s":  duration,
+		"ended_at":    endedAt,
+	}
+
+	winnerJSON, _ := json.Marshal(winnerHistory)
+	loserJSON, _ := json.Marshal(loserHistory)
+
+	return []*runtime.StorageWrite{
+		{
+			Collection:      historyCollection,
+			Key:             matchID,
+			UserID:          winnerID,
+			Value:           string(winnerJSON),
+			Version:         "*",
+			PermissionRead:  1,
+			PermissionWrite: 0,
+		},
+		{
+			Collection:      historyCollection,
+			Key:             matchID,
+			UserID:          loserID,
+			Value:           string(loserJSON),
+			Version:         "*",
+			PermissionRead:  1,
+			PermissionWrite: 0,
+		},
+	}
+}
+
+───── FILE: ./internal/matchmaking/handler.go ─────
+
+package matchmaking
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+)
+
+func Register(initializer runtime.Initializer) error {
+	return initializer.RegisterMatchmakerMatched(matchmakerMatched)
+}
+
+// matchmakerMatched وقتی Nakama دو بازیکن با معیار یکسان پیدا کرد اجرا می‌شود.
+//
+// 🔒 چک‌های امنیتی:
+//   1. هر دو باید مبلغ شرط یکسان داشته باشند
+//   2. مبلغ باید در whitelist میزهای مجاز باشد
+//   3. هر دو باید موجودی کافی داشته باشند (defense in depth)
+//   4. کسر اتمیک + idempotency
+func matchmakerMatched(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	entries []runtime.MatchmakerEntry,
+) (string, error) {
+	if len(entries) != 2 {
+		logger.Warn("Expected 2 entries, got %d", len(entries))
+		return "", nil
+	}
+
+	betA := extractBet(entries[0])
+	betB := extractBet(entries[1])
+	if betA != betB {
+		logger.Warn("Bet mismatch: %d vs %d", betA, betB)
+		return "", nil
+	}
+
+	// 🔒 Whitelist check: مبلغ باید یکی از میزهای مجاز باشد
+	if !config.IsAllowedBet(betA) {
+		logger.Warn("Bet not in allowed tables: %d", betA)
+		return "", nil
+	}
+
+	userA := entries[0].GetPresence().GetUserId()
+	userB := entries[1].GetPresence().GetUserId()
+	ticketA := entries[0].GetTicket()
+	ticketB := entries[1].GetTicket()
+	if userA == "" || userB == "" || userA == userB {
+		logger.Warn("Invalid users: %q, %q", userA, userB)
+		return "", nil
+	}
+	if ticketA == "" || ticketB == "" {
+		logger.Warn("Invalid tickets: %q, %q", ticketA, ticketB)
+		return "", nil
+	}
+
+	// 🔒 Defense in depth: چک موجودی هر دو بازیکن
+	// این جلوی سناریوی «client bypass start_game» را می‌گیرد.
+	if betA > 0 {
+		if !checkBalancesForMatch(ctx, logger, nk, userA, userB, betA) {
+			return "", nil
+		}
+	}
+
+	// 🔒 کسر اتمیک + idempotency + ساخت match
+	matchID, err := atomicDeductAndCreateMatch(
+		ctx, logger, nk,
+		userA, userB, ticketA, ticketB,
+		betA,
+	)
+	if err != nil {
+		logger.Warn("atomicDeductAndCreateMatch failed: %v", err)
+		return "", nil
+	}
+
+	if betA == 0 {
+		logger.Info("FREE PLAY match %s created: users=[%s,%s]", matchID, userA, userB)
+	} else {
+		logger.Info("Match %s created: bet=%d, users=[%s,%s], tickets=[%s,%s]",
+			matchID, betA, userA, userB, ticketA, ticketB)
+	}
+	return matchID, nil
+}
+
+// 🔒 checkBalancesForMatch — بررسی موجودی هر دو بازیکن قبل از کسر
+// از StartBalanceMultiplier (3) استفاده می‌کند تا بدترین باخت پوشش داده شود.
+func checkBalancesForMatch(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	userA, userB string,
+	betAmount int64,
+) bool {
+	if betAmount == 0 {
+		return true // Free play — نیازی به موجودی نیست
+	}
+	minRequired := config.MinBalanceForBet(betAmount)
+	for _, uid := range []string{userA, userB} {
+		acct, err := nk.AccountGetId(ctx, uid)
+		if err != nil {
+			logger.Warn("AccountGetId failed for %s: %v", uid, err)
+			return false
+		}
+		var w map[string]int64
+		if acct.Wallet != "" {
+			_ = json.Unmarshal([]byte(acct.Wallet), &w)
+		}
+		if w["coins"] < minRequired {
+			logger.Warn("User %s has %d coins, needs %d (bet=%d × %d)",
+				uid, w["coins"], minRequired, betAmount, config.StartBalanceMultiplier)
+			return false
+		}
+	}
+	return true
+}
+
+func extractBet(e runtime.MatchmakerEntry) int64 {
+	props := e.GetProperties()
+	if props == nil {
+		return 0
+	}
+	v, ok := props["bet_amount"]
+	if !ok {
+		return 0
+	}
+	switch val := v.(type) {
+	case float64:
+		return int64(val)
+	case int64:
+		return val
+	}
+	return 0
+}
+
+───── FILE: ./internal/matchmaking/idempotent.go ─────
+
+package matchmaking
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const idempotencyCollection = "match_idempotency"
+
+func idempotencyKey(ticketA, ticketB string) string {
+	keys := []string{ticketA, ticketB}
+	sort.Strings(keys)
+	h := sha256.Sum256([]byte(keys[0] + "|" + keys[1]))
+	return hex.EncodeToString(h[:])
+}
+
+func atomicDeductAndCreateMatch(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	userA, userB, ticketA, ticketB string,
+	betAmount int64,
+) (string, error) {
+	key := idempotencyKey(ticketA, ticketB)
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"user_a":     userA,
+		"user_b":     userB,
+		"bet_amount": betAmount,
+		"status":     "matched",
+		"match_id":   "",
+	})
+
+	// Step 1: ثبت اولیه + کسر اتمیک
+	_, _, err := nk.MultiUpdate(
+		ctx,
+		nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection:      idempotencyCollection,
+				Key:             key,
+				UserID:          "",
+				Value:           string(payload),
+				Version:         "*",
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{
+				UserID:    userA,
+				Changeset: map[string]int64{"coins": -betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_bet", "match_key": key},
+			},
+			{
+				UserID:    userB,
+				Changeset: map[string]int64{"coins": -betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_bet", "match_key": key},
+			},
+		},
+		true,
+	)
+	if err != nil {
+		logger.Warn("Atomic deduct failed (key=%s, bet=%d): %v", key, betAmount, err)
+		return "", err
+	}
+
+	// Step 2: ساخت Match — با پاس دادن player_a, player_b, idempotency
+	matchID, err := nk.MatchCreate(ctx, "backgammon", map[string]interface{}{
+		"bet_amount":  betAmount,
+		"idempotency": key,
+		"player_a":    userA, // 🔒 NEW
+		"player_b":    userB, // 🔒 NEW
+	})
+	if err != nil {
+		logger.Error("MatchCreate failed: %v — refunding atomically", err)
+		refundAtomic(ctx, logger, nk, userA, userB, betAmount, key)
+		return "", err
+	}
+
+	// Step 3: به‌روزرسانی key با match_id (با retry)
+	updatedPayload, _ := json.Marshal(map[string]interface{}{
+		"user_a":     userA,
+		"user_b":     userB,
+		"bet_amount": betAmount,
+		"status":     "match_created",
+		"match_id":   matchID,
+	})
+
+	var uerr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		_, uerr = nk.StorageWrite(ctx, []*runtime.StorageWrite{
+			{
+				Collection:      idempotencyCollection,
+				Key:             key,
+				UserID:          "",
+				Value:           string(updatedPayload),
+				Version:         "",
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		})
+		if uerr == nil {
+			break
+		}
+		logger.Warn("Step 3 attempt %d failed: %v", attempt, uerr)
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+		}
+	}
+	if uerr != nil {
+		logger.Error("CRITICAL: failed to record match_id after 3 retries (key=%s, match=%s): %v",
+			key, matchID, uerr)
+		// Note: reconcile checks MatchList; match exists so no refund will happen
+	}
+
+	return matchID, nil
+}
+
+func refundAtomic(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	userA, userB string,
+	betAmount int64,
+	key string,
+) {
+	refundPayload, _ := json.Marshal(map[string]interface{}{
+		"user_a":     userA,
+		"user_b":     userB,
+		"bet_amount": betAmount,
+		"status":     "refunded",
+		"match_id":   "",
+	})
+	_, _, err := nk.MultiUpdate(
+		ctx,
+		nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection:      idempotencyCollection,
+				Key:             key,
+				UserID:          "",
+				Value:           string(refundPayload),
+				Version:         "",
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{
+				UserID:    userA,
+				Changeset: map[string]int64{"coins": betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund", "key": key},
+			},
+			{
+				UserID:    userB,
+				Changeset: map[string]int64{"coins": betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund", "key": key},
+			},
+		},
+		true,
+	)
+	if err != nil {
+		logger.Error("CRITICAL: atomic refund failed (key=%s): %v", key, err)
+	}
+}
+
+───── FILE: ./internal/match/settlement.go ─────
+
+package match
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const settlementCollection = "match_settlements"
+
+func settleIdempotent(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	matchID, winnerID, loserID string,
+	betAmount int64,
+	cubeValue int,
+	gammonType int,
+	reason string,
+	effective int64, // 🔒 NEW: actual effective (may be capped)
+	extraWrites []*runtime.StorageWrite,
+) error {
+	// Free play — no coin movement, but still write history
+	if betAmount == 0 {
+		if len(extraWrites) > 0 {
+			if _, err := nk.StorageWrite(ctx, extraWrites); err != nil {
+				logger.Warn("History write failed for free play match %s: %v", matchID, err)
+				return err
+			}
+		}
+		logger.Info("Free play match %s — no payout (history recorded)", matchID)
+		return nil
+	}
+
+	if cubeValue < 1 {
+		cubeValue = 1
+	}
+	if gammonType < 1 {
+		gammonType = 1
+	}
+	if effective <= 0 {
+		// Safety: invalid effective → skip
+		logger.Warn("Settlement skipped: effective=%d (match=%s)", effective, matchID)
+		return nil
+	}
+
+	settlementKey := matchID
+	winnerPayout := effective + betAmount
+	loserPayment := effective - betAmount
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"winner":       winnerID,
+		"loser":        loserID,
+		"bet":          betAmount,
+		"cube_value":   cubeValue,
+		"gammon_type":  gammonType,
+		"reason":       reason,
+		"effective":    effective,
+		"winner_payout": winnerPayout,
+		"loser_payment": loserPayment,
+	})
+
+	walletUpdates := []*runtime.WalletUpdate{
+		{
+			UserID:    winnerID,
+			Changeset: map[string]int64{"coins": winnerPayout},
+			Metadata: map[string]interface{}{
+				"reason":      "backgammon_win",
+				"match":       matchID,
+				"bet":         betAmount,
+				"cube_value":  cubeValue,
+				"gammon_type": gammonType,
+			},
+		},
+	}
+	if loserPayment > 0 && loserID != "" {
+		walletUpdates = append(walletUpdates, &runtime.WalletUpdate{
+			UserID:    loserID,
+			Changeset: map[string]int64{"coins": -loserPayment},
+			Metadata: map[string]interface{}{
+				"reason":      "backgammon_loss",
+				"match":       matchID,
+				"bet":         betAmount,
+				"cube_value":  cubeValue,
+				"gammon_type": gammonType,
+			},
+		})
+	}
+
+	writes := []*runtime.StorageWrite{
+		{
+			Collection:      settlementCollection,
+			Key:             settlementKey,
+			UserID:          "",
+			Value:           string(payload),
+			Version:         "*",
+			PermissionRead:  0,
+			PermissionWrite: 0,
+		},
+	}
+	writes = append(writes, extraWrites...)
+
+	_, _, err := nk.MultiUpdate(
+		ctx, nil,
+		writes,
+		nil,
+		walletUpdates,
+		true,
+	)
+	if err != nil {
+		logger.Warn("Settlement skipped (match=%s, winner=%s, effective=%d): %v",
+			matchID, winnerID, effective, err)
+		return err
+	}
+	logger.Info("Settled: match=%s, winner=%s, effective=%d, payout=%d, loser_pay=%d",
+		matchID, winnerID, effective, winnerPayout, loserPayment)
+	return nil
+}
+
+───── FILE: ./internal/reconcile/reconcile.go ─────
+
+package reconcile
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const (
+	idempotencyCollection  = "match_idempotency"
+	orphanThresholdSeconds = 120
+	matchModuleName        = "backgammon"
+)
+
+func ReconcileRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	now := time.Now().Unix()
+
+	objs, _, err := nk.StorageList(ctx, "", "", idempotencyCollection, 1000, "")
+	if err != nil {
+		return "", runtime.NewError("storage list failed", 13)
+	}
+
+	refunded := 0
+	matchedExists := 0
+	for _, obj := range objs {
+		// Skip legacy prefix records
+		if strings.HasPrefix(obj.Key, "matched:") ||
+			strings.HasPrefix(obj.Key, "refund:") ||
+			strings.HasPrefix(obj.Key, "refunded:") {
+			continue
+		}
+
+		var data map[string]interface{}
+		if err := json.Unmarshal([]byte(obj.Value), &data); err != nil {
+			continue
+		}
+
+		// Skip if match was recorded
+		if matchID, hasMatch := data["match_id"]; hasMatch && matchID != "" {
+			continue
+		}
+
+		// Skip if already refunded
+		if status, _ := data["status"].(string); strings.HasPrefix(status, "refund") {
+			continue
+		}
+
+		createdAt := obj.CreateTime.AsTime().Unix()
+		if now-createdAt < orphanThresholdSeconds {
+			continue
+		}
+
+		userA, _ := data["user_a"].(string)
+		userB, _ := data["user_b"].(string)
+		betAmount, _ := data["bet_amount"].(float64)
+		if userA == "" || userB == "" || betAmount <= 0 {
+			continue
+		}
+
+		// 🔒 CRITICAL: چک کنید آیا match با این idempotency key وجود دارد
+		// این جلوی double-credit را در سناریوی Step 3 failure می‌گیرد
+		query := fmt.Sprintf("+idempotency:%s", obj.Key)
+		matches, merr := nk.MatchList(ctx, 10, true, "", nil, nil, query)
+		if merr != nil {
+			// نمی‌توانیم تأیید کنیم — skip refund (safe)
+			logger.Warn("Reconcile: MatchList failed for key %s: %v, skipping", obj.Key, merr)
+			continue
+		}
+		if len(matches) > 0 {
+			// Match وجود دارد ولی Step 3 failed → علامت‌گذاری، بدون refund
+			logger.Info("Reconcile: match exists for key %s, updating status, skipping refund",
+				obj.Key)
+			matchedPayload, _ := json.Marshal(map[string]interface{}{
+				"user_a":     userA,
+				"user_b":     userB,
+				"bet_amount": betAmount,
+				"status":     "match_created",
+				"match_id":   "recovered_by_reconcile",
+			})
+			_, _ = nk.StorageWrite(ctx, []*runtime.StorageWrite{
+				{
+					Collection:      idempotencyCollection,
+					Key:             obj.Key,
+					UserID:          "",
+					Value:           string(matchedPayload),
+					Version:         "",
+					PermissionRead:  0,
+					PermissionWrite: 0,
+				},
+			})
+			matchedExists++
+			continue
+		}
+
+		// Match واقعاً وجود ندارد → refund
+		refundPayload, _ := json.Marshal(map[string]interface{}{
+			"user_a":     userA,
+			"user_b":     userB,
+			"bet_amount": betAmount,
+			"status":     "refunded_by_reconcile",
+			"match_id":   "",
+		})
+
+		_, _, err := nk.MultiUpdate(
+			ctx, nil,
+			[]*runtime.StorageWrite{
+				{
+					Collection:      idempotencyCollection,
+					Key:             obj.Key,
+					UserID:          "",
+					Value:           string(refundPayload),
+					Version:         "",
+					PermissionRead:  0,
+					PermissionWrite: 0,
+				},
+			},
+			nil,
+			[]*runtime.WalletUpdate{
+				{UserID: userA, Changeset: map[string]int64{"coins": int64(betAmount)},
+					Metadata: map[string]interface{}{"reason": "backgammon_reconcile_refund"}},
+				{UserID: userB, Changeset: map[string]int64{"coins": int64(betAmount)},
+					Metadata: map[string]interface{}{"reason": "backgammon_reconcile_refund"}},
+			},
+			true,
+		)
+		if err != nil {
+			logger.Warn("Reconcile refund failed for key %s: %v", obj.Key, err)
+			continue
+		}
+		refunded++
+		logger.Info("Reconcile refunded key=%s, users=[%s,%s], amount=%d",
+			obj.Key, userA, userB, int64(betAmount))
+	}
+
+	result, _ := json.Marshal(map[string]interface{}{
+		"refunded":       refunded,
+		"matched_exists": matchedExists,
+	})
+	return string(result), nil
+}
+
+───── FILE: ./internal/rpc/leaderboard.go ─────
+
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const defaultLeaderboardID = "backgammon_wins"
+
+type LeaderboardRequest struct {
+	LeaderboardID string `json:"leaderboard_id,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+}
+
+func LeaderboardRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	_, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if !ok {
+		return "", runtime.NewError("unauthenticated", 16)
+	}
+
+	var req LeaderboardRequest
+	if payload != "" {
+		_ = json.Unmarshal([]byte(payload), &req)
+	}
+	lbID := req.LeaderboardID
+	if lbID == "" {
+		lbID = defaultLeaderboardID
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 10
+	}
+
+	// 5 return values, limit is int
+	records, _, _, _, err := nk.LeaderboardRecordsList(
+		ctx, lbID, nil, limit, "", 0)
+	if err != nil {
+		logger.Error("LeaderboardRecordsList failed: %v", err)
+		return "", runtime.NewError("failed to list leaderboard", 13)
+	}
+
+	out := make([]map[string]interface{}, 0, len(records))
+	for _, r := range records {
+		out = append(out, map[string]interface{}{
+			"owner_id": r.GetOwnerId(),
+			"username": r.GetUsername(),
+			"score":    r.GetScore(),
+			"rank":     r.GetRank(),
+		})
+	}
+
+	result, _ := json.Marshal(map[string]interface{}{
+		"leaderboard_id": lbID,
+		"count":          len(out),
+		"records":        out,
+	})
+	return string(result), nil
+}
+
+───── FILE: ./internal/rpc/list_tables.go ─────
+
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+)
+
+type TableInfo struct {
+	BetAmount  int64  `json:"bet_amount"`
+	MinBalance int64  `json:"min_balance"`
+	Label      string `json:"label"`
+	CanAfford  bool   `json:"can_afford"`
+	IsFree     bool   `json:"is_free"`
+}
+
+type ListTablesResponse struct {
+	UserBalance int64       `json:"user_balance"`
+	Tables      []TableInfo `json:"tables"`
+}
+
+// ListTablesRPC لیست میزهای قابل بازی + وضعیت دسترسی کاربر را برمی‌گرداند.
+// Client این را در startup صدا می‌زند تا UI جدول‌ها را بسازد.
+func ListTablesRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if !ok || userID == "" {
+		return "", runtime.NewError("unauthenticated", 16)
+	}
+
+	// خواندن موجودی فعلی کاربر
+	account, err := nk.AccountGetId(ctx, userID)
+	if err != nil {
+		logger.Error("AccountGetId failed for %s: %v", userID, err)
+		return "", runtime.NewError("failed to read account", 13)
+	}
+	var wallet map[string]int64
+	if account.Wallet != "" {
+		_ = json.Unmarshal([]byte(account.Wallet), &wallet)
+	}
+	userBalance := wallet["coins"]
+
+	// ساخت لیست میزها
+	tables := make([]TableInfo, 0, len(config.AllowedBetAmounts))
+	for _, bet := range config.AllowedBetAmounts {
+		minBal := config.MinBalanceForBet(bet)
+		tables = append(tables, TableInfo{
+			BetAmount:  bet,
+			MinBalance: minBal,
+			Label:      config.BetLabel(bet),
+			CanAfford:  userBalance >= minBal,
+			IsFree:     bet == 0,
+		})
+	}
+
+	result, _ := json.Marshal(ListTablesResponse{
+		UserBalance: userBalance,
+		Tables:      tables,
+	})
+	return string(result), nil
+}
+
+───── FILE: ./internal/rpc/match_history.go ─────
+
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const historyCollection = "match_history"
+
+type MatchHistoryRequest struct {
+	Limit int `json:"limit,omitempty"`
+}
+
+func MatchHistoryRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if !ok || userID == "" {
+		return "", runtime.NewError("unauthenticated", 16)
+	}
+
+	var req MatchHistoryRequest
+	if payload != "" {
+		_ = json.Unmarshal([]byte(payload), &req)
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+
+	// 🔒 FIX: StorageList با ownerID="" فقط آبجکت‌های Global را برمی‌گرداند.
+	// برای خواندن آبجکت‌های user-owned، باید ownerID=userID باشد.
+	// callerID="" (server-level، بدون permission filter) + ownerID=userID (فقط این user)
+	objs, _, err := nk.StorageList(ctx, "", userID, historyCollection, limit, "")
+	if err != nil {
+		logger.Error("StorageList failed: %v", err)
+		return "", runtime.NewError("failed to list history", 13)
+	}
+
+	logger.Info("MatchHistoryRPC: user=%s objs=%d", userID, len(objs))
+
+	records := make([]map[string]interface{}, 0, len(objs))
+	for _, obj := range objs {
+		var data map[string]interface{}
+		if err := json.Unmarshal([]byte(obj.Value), &data); err != nil {
+			continue
+		}
+		data["_key"] = obj.Key
+		data["_created"] = obj.CreateTime.AsTime().Unix()
+		records = append(records, data)
+	}
+
+	result, _ := json.Marshal(map[string]interface{}{
+		"count":   len(records),
+		"records": records,
+	})
+	return string(result), nil
+}
+
+───── FILE: ./internal/rpc/register.go ─────
+
+package rpc
+
+import (
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/reconcile"
+)
+
+func Register(initializer runtime.Initializer) error {
+	if err := initializer.RegisterRpc("start_game", StartGameRPC); err != nil {
+		return err
+	}
+	if err := initializer.RegisterRpc("list_tables", ListTablesRPC); err != nil {
+		return err
+	}
+	if err := initializer.RegisterRpc("reconcile", reconcile.ReconcileRPC); err != nil {
+		return err
+	}
+	if err := initializer.RegisterRpc("match_history", MatchHistoryRPC); err != nil {
+		return err
+	}
+	if err := initializer.RegisterRpc("leaderboard", LeaderboardRPC); err != nil {
+		return err
+	}
+	return nil
+}
+
+───── FILE: ./internal/rpc/start_game.go ─────
+
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+	"github.com/akftes/nakama_server/internal/security"
+)
+
+var startGameLimiter = security.NewRateLimiter(5, 10)
+
+type StartGameRequest struct {
+	BetAmount int64 `json:"bet_amount"`
+}
+
+type StartGameResponse struct {
+	OK bool `json:"ok"`
+}
+
+func StartGameRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if !ok || userID == "" {
+		return "", runtime.NewError("unauthenticated", 16)
+	}
+
+	// 🔒 Rate limit
+	if !startGameLimiter.Allow(userID) {
+		return "", runtime.NewError("rate limit exceeded", 8)
+	}
+
+	var req StartGameRequest
+	if err := json.Unmarshal([]byte(payload), &req); err != nil {
+		return "", runtime.NewError("invalid payload", 3)
+	}
+
+	// 🔒 Whitelist check: فقط مبالغ میزهای مجاز
+	if !config.IsAllowedBet(req.BetAmount) {
+		logger.Warn("User %s requested disallowed bet=%d", userID, req.BetAmount)
+		return "", runtime.NewError("bet amount not available in any table", 3)
+	}
+
+	account, err := nk.AccountGetId(ctx, userID)
+	if err != nil {
+		logger.Error("AccountGetId failed for %s: %v", userID, err)
+		return "", runtime.NewError("failed to read account", 13)
+	}
+	var wallet map[string]int64
+	if account.Wallet != "" {
+		_ = json.Unmarshal([]byte(account.Wallet), &wallet)
+	}
+
+	// 🔒 چک موجودی: باید بتواند بدترین باخت (Backgammon در cube=1) را پوشش دهد
+	// min_balance = bet × 3 (برای bet=0 → 0، پس free play همیشه مجاز)
+	minRequired := config.MinBalanceForBet(req.BetAmount)
+	if wallet["coins"] < minRequired {
+		logger.Warn("User %s has %d coins, needs %d for bet=%d",
+			userID, wallet["coins"], minRequired, req.BetAmount)
+		return "", runtime.NewError("insufficient coins", 3)
+	}
+
+	out, _ := json.Marshal(StartGameResponse{OK: true})
+	return string(out), nil
+}
+
+───── FILE: ./internal/security/hooks.go ─────
+
+package security
+
+import (
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+// RegisterSecurityHooks در حال حاضر خالی است.
+// در Nakama v3.44.2، هوک BeforeWalletUpdate وجود ندارد و
+// WalletUpdate فقط از کد سرور قابل فراخوانی است.
+// امنیت کیف پول از طریق اعتبارسنجی در RPCهای مربوطه تضمین می‌شود.
+func RegisterSecurityHooks(initializer runtime.Initializer, logger runtime.Logger) error {
+	return nil
+}
+
+───── FILE: ./internal/security/ratelimit.go ─────
+
+package security
+
+import (
+	"sync"
+	"time"
+)
+
+// RateLimiter محدودکننده نرخ per-user با الگوریتم Token Bucket.
+type RateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	rate    float64
+	burst   int
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func NewRateLimiter(rate float64, burst int) *RateLimiter {
+	return &RateLimiter{
+		buckets: make(map[string]*bucket),
+		rate:    rate,
+		burst:   burst,
+	}
+}
+
+// Allow بررسی می‌کند آیا کاربر می‌تواند پیام بعدی را بفرستد.
+func (r *RateLimiter) Allow(userID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	b, ok := r.buckets[userID]
+	if !ok {
+		r.buckets[userID] = &bucket{tokens: float64(r.burst - 1), last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.tokens += elapsed * r.rate
+	if b.tokens > float64(r.burst) {
+		b.tokens = float64(r.burst)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Cleanup حافظه‌ی کاربر را آزاد می‌کند (در MatchLeave فراخوانی شود).
+func (r *RateLimiter) Cleanup(userID string) {
+	r.mu.Lock()
+	delete(r.buckets, userID)
+	r.mu.Unlock()
+}
+
+───── FILE: ./internal/security/validation.go ─────
+
+package security
+
+import "errors"
+
+var ErrInvalidBetAmount = errors.New("invalid bet amount")
+
+// ValidateBetAmount مبلغ شرط را در محدوده مجاز بررسی می‌کند.
+func ValidateBetAmount(amount, min, max int64) error {
+	if amount < min || amount > max {
+		return ErrInvalidBetAmount
+	}
+	return nil
+}
+
+───── FILE: ./internal/telegram/http.go ─────
+
+package telegram
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+type authRequest struct {
+	InitData string `json:"init_data"`
+}
+
+type authResponse struct {
+	Token    string `json:"token"`
+	UserID   string `json:"user_id"`
+	Username string `json:"username"`
+	Created  bool   `json:"created"`
+}
+
+// authenticateCustomViaREST — از REST API خود Nakama استفاده می‌کند
+// تا از باگ nk.AuthenticateCustom (که نام کاربری را به‌جای JWT برمی‌گرداند) دور بزند.
+func authenticateCustomViaREST(customID, serverKey string) (userID, token string, created bool, err error) {
+	body := map[string]interface{}{
+		"id":     customID,
+		"create": true,
+	}
+	bodyJSON, err := json.Marshal(body)
+	if err != nil {
+		return "", "", false, err
+	}
+
+	req, err := http.NewRequest("POST",
+		"http://127.0.0.1:7350/v2/account/authenticate/custom",
+		bytes.NewReader(bodyJSON))
+	if err != nil {
+		return "", "", false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	auth := base64.StdEncoding.EncodeToString([]byte(serverKey + ":"))
+	req.Header.Set("Authorization", "Basic "+auth)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return "", "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	var result struct {
+		Token   string `json:"token"`
+		Created bool   `json:"created"`
+		User    struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", "", false, err
+	}
+
+	return result.User.ID, result.Token, result.Created, nil
+}
+
+func RegisterHttp(initializer runtime.Initializer, logger runtime.Logger, nk runtime.NakamaModule) error {
+	botToken := os.Getenv("TELEGRAM_BOT_TOKEN")
+	if botToken == "" {
+		logger.Warn("TELEGRAM_BOT_TOKEN not set — /telegram_auth endpoint disabled")
+		return nil
+	}
+
+	serverKey := os.Getenv("NAKAMA_SOCKET_SERVER_KEY")
+	if serverKey == "" {
+		logger.Error("NAKAMA_SOCKET_SERVER_KEY not set — /telegram_auth endpoint disabled")
+		return nil
+	}
+
+	return initializer.RegisterHttp("/telegram_auth", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+
+		var req authRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, http.StatusBadRequest)
+			return
+		}
+		if req.InitData == "" {
+			http.Error(w, `{"error":"init_data required"}`, http.StatusBadRequest)
+			return
+		}
+
+		initData, err := ValidateInitData(req.InitData, botToken, 24*time.Hour)
+		if err != nil {
+			logger.Warn("Telegram initData invalid: %v", err)
+			http.Error(w, `{"error":"invalid init_data"}`, http.StatusUnauthorized)
+			return
+		}
+
+		customID := fmt.Sprintf("tg:%d", initData.User.ID)
+
+		// Authenticate via REST API (JWT guaranteed)
+		userID, token, created, err := authenticateCustomViaREST(customID, serverKey)
+		if err != nil {
+			logger.Error("authenticateCustomViaREST failed: %v", err)
+			http.Error(w, `{"error":"auth failed"}`, http.StatusInternalServerError)
+			return
+		}
+
+		// Sanity: token should be JWT
+		if !strings.HasPrefix(token, "eyJ") {
+			logger.Error("CRITICAL: REST auth returned non-JWT token: len=%d", len(token))
+			http.Error(w, `{"error":"invalid token"}`, http.StatusInternalServerError)
+			return
+		}
+
+		logger.Info("REST auth OK: userID=%s token_len=%d created=%v", userID, len(token), created)
+
+		// Set username + metadata
+		desiredUsername := strings.TrimSpace(initData.User.Username)
+		if desiredUsername == "" {
+			desiredUsername = strings.TrimSpace(initData.User.FirstName)
+		}
+
+		finalUsername := ""
+		if desiredUsername != "" {
+			meta := map[string]interface{}{
+				"telegram_id":       initData.User.ID,
+				"telegram_username": initData.User.Username,
+				"first_name":        initData.User.FirstName,
+				"last_name":         initData.User.LastName,
+				"language_code":     initData.User.LanguageCode,
+				"is_premium":        initData.User.IsPremium,
+				"photo_url":         initData.User.PhotoURL,
+				"start_param":       initData.StartParam,
+			}
+			if err := nk.AccountUpdateId(ctx, userID, desiredUsername, meta,
+				initData.User.FirstName, "", "", initData.User.LanguageCode, initData.User.PhotoURL); err != nil {
+				logger.Warn("AccountUpdateId with username=%q failed: %v", desiredUsername, err)
+			} else {
+				finalUsername = desiredUsername
+				logger.Info("AccountUpdateId OK: userID=%s username=%q", userID, desiredUsername)
+			}
+		}
+
+		if finalUsername == "" {
+			meta := map[string]interface{}{
+				"telegram_id":       initData.User.ID,
+				"telegram_username": initData.User.Username,
+				"first_name":        initData.User.FirstName,
+				"last_name":         initData.User.LastName,
+				"language_code":     initData.User.LanguageCode,
+				"is_premium":        initData.User.IsPremium,
+				"photo_url":         initData.User.PhotoURL,
+				"start_param":       initData.StartParam,
+			}
+			if err := nk.AccountUpdateId(context.Background(), userID, "", meta,
+				initData.User.FirstName, "", "", initData.User.LanguageCode, initData.User.PhotoURL); err != nil {
+				logger.Warn("AccountUpdateId (meta only) failed: %v", err)
+			}
+		}
+
+		resp := authResponse{
+			Token:    token,
+			UserID:   userID,
+			Username: finalUsername,
+			Created:  created,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}, http.MethodPost)
+}
+
+───── FILE: ./internal/telegram/validate.go ─────
+
+package telegram
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+// User — آبجکت user داخل initData.
+type User struct {
+	ID           int64  `json:"id"`
+	FirstName    string `json:"first_name"`
+	LastName     string `json:"last_name"`
+	Username     string `json:"username"`
+	LanguageCode string `json:"language_code"`
+	IsPremium    bool   `json:"is_premium"`
+	PhotoURL     string `json:"photo_url"`
+}
+
+// InitData — initData پارس‌شده.
+type InitData struct {
+	QueryID      string
+	AuthDate     int64
+	User         User
+	StartParam   string
+	ChatType     string
+	ChatInstance string
+	Hash         string
+}
+
+// ValidateInitData امضای HMAC-SHA256 را بررسی می‌کند.
+// maxAge > 0 → تازگی auth_date چک می‌شود (مثلاً 24h).
+func ValidateInitData(initData, botToken string, maxAge time.Duration) (*InitData, error) {
+	if initData == "" {
+		return nil, errors.New("initData is empty")
+	}
+	if botToken == "" {
+		return nil, errors.New("bot token not configured")
+	}
+
+	q, err := url.ParseQuery(initData)
+	if err != nil {
+		return nil, fmt.Errorf("parse initData: %w", err)
+	}
+
+	hash := q.Get("hash")
+	if hash == "" {
+		return nil, errors.New("hash missing")
+	}
+
+	// data_check_string: sort remaining key=value pairs, join with \n
+	pairs := make([]string, 0, len(q))
+	for k, vals := range q {
+		if k == "hash" || k == "signature" {
+			continue
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		pairs = append(pairs, k+"="+vals[0])
+	}
+	sort.Strings(pairs)
+	dataCheckString := strings.Join(pairs, "\n")
+
+	// secret_key = HMAC-SHA256("WebAppData", bot_token)
+	secretKey := hmacSHA256([]byte("WebAppData"), []byte(botToken))
+	// expected_hash = HMAC-SHA256(secret_key, data_check_string)
+	expectedHash := hex.EncodeToString(hmacSHA256(secretKey, []byte(dataCheckString)))
+
+	if !hmac.Equal([]byte(expectedHash), []byte(hash)) {
+		return nil, errors.New("invalid signature")
+	}
+
+	result := &InitData{
+		QueryID:      q.Get("query_id"),
+		StartParam:   q.Get("start_param"),
+		ChatType:     q.Get("chat_type"),
+		ChatInstance: q.Get("chat_instance"),
+		Hash:         hash,
+	}
+
+	if authDateStr := q.Get("auth_date"); authDateStr != "" {
+		var authDate int64
+		if _, err := fmt.Sscanf(authDateStr, "%d", &authDate); err != nil {
+			return nil, fmt.Errorf("parse auth_date: %w", err)
+		}
+		result.AuthDate = authDate
+	}
+
+	// تازگی (اختیاری)
+	if maxAge > 0 && result.AuthDate > 0 {
+		age := time.Since(time.Unix(result.AuthDate, 0))
+		if age > maxAge {
+			return nil, fmt.Errorf("initData too old: %v", age)
+		}
+	}
+
+	if userJSON := q.Get("user"); userJSON != "" {
+		if err := json.Unmarshal([]byte(userJSON), &result.User); err != nil {
+			return nil, fmt.Errorf("parse user: %w", err)
+		}
+	}
+	if result.User.ID == 0 {
+		return nil, errors.New("user.id missing")
+	}
+
+	return result, nil
+}
+
+func hmacSHA256(key, msg []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(msg)
+	return mac.Sum(nil)
+}
+
+───── FILE: ./internal/telegram/validate_test.go ─────
+
+package telegram
+
+import (
+	"encoding/hex"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testBotToken = "123456:TEST_TOKEN"
+
+func signInitData(botToken string, fields map[string]string) string {
+	pairs := make([]string, 0, len(fields))
+	for k, v := range fields {
+		pairs = append(pairs, k+"="+v)
+	}
+	sort.Strings(pairs)
+	dataCheckString := strings.Join(pairs, "\n")
+
+	secretKey := hmacSHA256([]byte("WebAppData"), []byte(botToken))
+	hash := hex.EncodeToString(hmacSHA256(secretKey, []byte(dataCheckString)))
+
+	q := url.Values{}
+	for k, v := range fields {
+		q.Set(k, v)
+	}
+	q.Set("hash", hash)
+	return q.Encode()
+}
+
+func TestValidateInitData_Valid(t *testing.T) {
+	userJSON := `{"id":123456789,"first_name":"Test","username":"testuser","language_code":"en"}`
+	initData := signInitData(testBotToken, map[string]string{
+		"query_id":  "AAHdF6IQAAAAAN0XohDhrOrc",
+		"user":      userJSON,
+		"auth_date": fmt.Sprintf("%d", time.Now().Unix()),
+	})
+
+	result, err := ValidateInitData(initData, testBotToken, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("expected valid, got: %v", err)
+	}
+	if result.User.ID != 123456789 {
+		t.Fatalf("user id = %d", result.User.ID)
+	}
+	if result.User.Username != "testuser" {
+		t.Fatalf("username = %q", result.User.Username)
+	}
+}
+
+func TestValidateInitData_InvalidHash(t *testing.T) {
+	userJSON := `{"id":123456789,"first_name":"Test"}`
+	initData := signInitData("wrong-token", map[string]string{
+		"query_id":  "AAHdF6IQAAAAAN0XohDhrOrc",
+		"user":      userJSON,
+		"auth_date": fmt.Sprintf("%d", time.Now().Unix()),
+	})
+	if _, err := ValidateInitData(initData, testBotToken, 24*time.Hour); err == nil {
+		t.Fatal("expected error for wrong token")
+	}
+}
+
+func TestValidateInitData_Expired(t *testing.T) {
+	userJSON := `{"id":123456789,"first_name":"Test"}`
+	initData := signInitData(testBotToken, map[string]string{
+		"query_id":  "AAHdF6IQAAAAAN0XohDhrOrc",
+		"user":      userJSON,
+		"auth_date": fmt.Sprintf("%d", time.Now().Add(-48*time.Hour).Unix()),
+	})
+	if _, err := ValidateInitData(initData, testBotToken, 24*time.Hour); err == nil {
+		t.Fatal("expected error for expired initData")
+	}
+}
+
+func TestValidateInitData_MissingUser(t *testing.T) {
+	initData := signInitData(testBotToken, map[string]string{
+		"query_id":  "AAHdF6IQAAAAAN0XohDhrOrc",
+		"auth_date": fmt.Sprintf("%d", time.Now().Unix()),
+	})
+	if _, err := ValidateInitData(initData, testBotToken, 24*time.Hour); err == nil {
+		t.Fatal("expected error for missing user")
+	}
+}
+
+───── FILE: ./internal/transport/codec.go ─────
+
+package transport
+
+import (
+	"encoding/json"
+	"errors"
+
+	"github.com/akftes/nakama_server/internal/config"
+)
+
+var ErrMessageTooLarge = errors.New("message exceeds size limit")
+
+// DecodeClientMessage ورودی خام را با محدودیت اندازه و whitelist اکشن دیکد می‌کند.
+func DecodeClientMessage(raw []byte) (*ClientMessage, error) {
+	if len(raw) > config.MaxMessageBytes {
+		return nil, ErrMessageTooLarge
+	}
+	var m ClientMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, errors.New("invalid json")
+	}
+	if !m.Action.IsValid() {
+		return nil, errors.New("unknown action")
+	}
+	return &m, nil
+}
+
+// Encode پیام خروجی به JSON.
+func Encode(msg *ServerMessage) ([]byte, error) {
+	return json.Marshal(msg)
+}
+
+───── FILE: ./internal/transport/messages.go ─────
+
+package transport
+
+import "encoding/json"
+
+type ActionType string
+
+const (
+	ActionRollDice     ActionType = "roll_dice"
+	ActionMovePiece    ActionType = "move_piece"
+	ActionForfeit      ActionType = "forfeit"
+	ActionUndoMove     ActionType = "undo_move"
+	ActionOfferDouble  ActionType = "offer_double"
+	ActionAcceptDouble ActionType = "accept_double"
+	ActionDropDouble   ActionType = "drop_double"
+	ActionChat         ActionType = "chat" // 🔒 NEW
+)
+
+func (a ActionType) IsValid() bool {
+	switch a {
+	case ActionRollDice, ActionMovePiece, ActionForfeit, ActionUndoMove,
+		ActionOfferDouble, ActionAcceptDouble, ActionDropDouble, ActionChat:
+		return true
+	}
+	return false
+}
+
+type ClientMessage struct {
+	Action ActionType      `json:"action"`
+	Data   json.RawMessage `json:"data,omitempty"`
+}
+
+type MovePieceData struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// 🔒 Chat input
+type ChatActionData struct {
+	Text string `json:"text"`
+}
+
+// 🔒 Chat output
+type ChatMessageData struct {
+	SenderID   string `json:"sender_id"`
+	SenderName string `json:"sender_name"`
+	Text       string `json:"text"`
+	Timestamp  int64  `json:"timestamp"`
+}
+
+type ServerMessage struct {
+	Type string      `json:"type"`
+	Data interface{} `json:"data,omitempty"`
+}
+
+type GameStartData struct {
+	PlayerIDs   []string `json:"player_ids"`
+	CurrentTurn string   `json:"current_turn"`
+	Board       [26]int  `json:"board"`
+	BetAmount   int64    `json:"bet_amount"`
+	CubeValue   int      `json:"cube_value"`
+	CubeOwner   string   `json:"cube_owner"`
+}
+
+type DiceRolledData struct {
+	Dice     []int  `json:"dice"`
+	NextTurn string `json:"next_turn"`
+	Roller   string `json:"roller"`
+	NoMoves  bool   `json:"no_moves,omitempty"`
+}
+
+type MoveAppliedData struct {
+	From     int     `json:"from"`
+	To       int     `json:"to"`
+	DieUsed  int     `json:"die_used"`
+	Board    [26]int `json:"board"`
+	NextTurn string  `json:"next_turn"`
+	CanUndo  bool    `json:"can_undo"`
+}
+
+type MoveUndoneData struct {
+	From     int     `json:"from"`
+	To       int     `json:"to"`
+	Board    [26]int `json:"board"`
+	Dice     []int   `json:"dice"`
+	NextTurn string  `json:"next_turn"`
+}
+
+type GameEndedData struct {
+	Winner     string `json:"winner"`
+	Reason     string `json:"reason"`
+	CubeValue  int    `json:"cube_value"`
+	GammonType int    `json:"gammon_type"` // 🔒 NEW: 1=normal, 2=gammon, 3=backgammon
+}
+
+type ErrorData struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type DoubleOfferedData struct {
+	OfferedBy string `json:"offered_by"`
+	CubeValue int    `json:"cube_value"`
+	NewValue  int    `json:"new_value"`
+}
+
+type DoubleAcceptedData struct {
+	AcceptedBy string `json:"accepted_by"`
+	CubeValue  int    `json:"cube_value"`
+	CubeOwner  string `json:"cube_owner"`
+	NextTurn   string `json:"next_turn"`
+}
+
+type TurnTimedOutData struct {
+	TimedOutUser   string `json:"timed_out_user"`
+	NextTurn       string `json:"next_turn"`
+	AutoPassStreak int    `json:"auto_pass_streak"`
+	MaxAutoPass    int    `json:"max_auto_pass"`
+}
+
+───── FILE: main.go ─────
+
+package main
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/match"
+	"github.com/akftes/nakama_server/internal/matchmaking"
+	"github.com/akftes/nakama_server/internal/rpc"
+	"github.com/akftes/nakama_server/internal/security"
+	"github.com/akftes/nakama_server/internal/telegram"
+
+)
+
+func InitModule(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	initializer runtime.Initializer,
+) error {
+	logger.Info("🎲 Backgammon server module loading...")
+
+	if err := security.RegisterSecurityHooks(initializer, logger); err != nil {
+		logger.Error("Security hooks failed: %v", err)
+		return err
+	}
+	if err := match.Register(initializer); err != nil {
+		logger.Error("Match handler failed: %v", err)
+		return err
+	}
+	if err := matchmaking.Register(initializer); err != nil {
+		logger.Error("Matchmaker failed: %v", err)
+		return err
+	}
+	if err := rpc.Register(initializer); err != nil {
+		logger.Error("RPCs failed: %v", err)
+		return err
+	}
+		// 🔒 Telegram Mini App auth endpoint (public POST /telegram_auth)
+	if err := telegram.RegisterHttp(initializer, logger, nk); err != nil {
+		logger.Error("Telegram auth HTTP handler failed: %v", err)
+		return err
+	}
+
+	// 🔒 Leaderboard: backgammon_wins (descending sort, increment operator)
+	// استفاده از string literals — از وابستگی به constants غیرموجود جلوگیری می‌کند
+	if err := nk.LeaderboardCreate(
+		ctx,
+		"backgammon_wins",
+		true,   // authoritative
+		"desc", // sort order
+		"incr", // operator: adds to existing score
+		"",     // reset schedule (none)
+		nil,	//metadata
+		true,	//enableRanks
+	); err != nil {
+		logger.Warn("LeaderboardCreate (may already exist): %v", err)
+	}
+	
+	 // متریک‌های سفارشی بازی
+    	nk.MetricsCounterAdd("backgammon_matches_started_total", map[string]string{
+        "module": "backgammon",
+    	}, 0)
+   	 nk.MetricsGaugeSet("backgammon_active_matches", map[string]string{}, 0)
+    	// ...
+
+	logger.Info("✅ Backgammon server module loaded successfully.")
+	return nil
+}
+
+func main() {}
+
+═══════════════════════════════════════════════════════════════════
+  GO MODULE & BUILD FILES
+═══════════════════════════════════════════════════════════════════
+
+───── FILE: go.mod ─────
+module github.com/akftes/nakama_server
+
+go 1.25.5
+
+require github.com/heroiclabs/nakama-common v1.44.2
+
+require google.golang.org/protobuf v1.36.11 // indirect
+
+───── FILE: Dockerfile.build ─────
+FROM heroiclabs/nakama-pluginbuilder:3.37.0
+
+WORKDIR /builder
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN go build --trimpath --buildmode=plugin -o backgammon.so .
+
+═══════════════════════════════════════════════════════════════════
+  DOCKER & ENV
+═══════════════════════════════════════════════════════════════════
+
+───── FILE: docker-compose.yml (secrets redacted) ─────
+services:
+  postgres:
+    container_name: postgres
+    image: postgres:16.8-alpine
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-nakama}
+      - POSTGRES_PASSWORD=***REDACTED*** is required in .env}
+    volumes:
+      - data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nakama"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  nakama:
+    container_name: nakama
+    image: heroiclabs/nakama:3.37.0
+    environment:
+      - TURN_TIMER_SECONDS=${TURN_TIMER_SECONDS:-60}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - NAKAMA_SOCKET_SERVER_KEY=***REDACTED***
+    entrypoint:
+      - "/bin/sh"
+      - "-ecx"
+      - >
+        /nakama/nakama migrate up
+        --database.address "postgres:${POSTGRES_PASSWORD=***REDACTED***" &&
+        exec /nakama/nakama
+        --name nakama1
+        --database.address "postgres:${POSTGRES_PASSWORD=***REDACTED***"
+        --socket.server_key "${NAKAMA_SOCKET_SERVER_KEY}"
+        --session.encryption_key "${NAKAMA_SESSION_ENCRYPTION_KEY}"
+        --session.refresh_encryption_key "${NAKAMA_SESSION_REFRESH_ENCRYPTION_KEY}"
+        --runtime.http_key "${NAKAMA_HTTP_KEY}"
+        --console.username "${NAKAMA_CONSOLE_USERNAME:-admin}"
+        --console.password "${NAKAMA_CONSOLE_PASSWORD}"
+        --console.signing_key "${NAKAMA_CONSOLE_SIGNING_KEY}"
+        --logger.level "${LOG_LEVEL:-WARN}"
+        --metrics.prometheus_port 9100
+        --session.token_expiry_sec 7200
+        --session.refresh_token_expiry_sec 604800
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./modules:/nakama/data/modules
+    ports:
+      - "127.0.0.1:7349:7349"
+      - "127.0.0.1:7350:7350"
+      - "127.0.0.1:7351:7351"
+      - "127.0.0.1:9100:9100"
+    healthcheck:
+      test: ["CMD", "/nakama/nakama", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  prometheus:
+    container_name: prometheus
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - nakama
+    restart: unless-stopped
+
+  grafana:
+    container_name: grafana
+    image: grafana/grafana:11.0.0
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=***REDACTED*** required in .env}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  data:
+  prometheus_data:
+  grafana_data:
+
+───── FILE: .env (keys only) ─────
+POSTGRES_DB=***REDACTED***
+POSTGRES_PASSWORD=***REDACTED***
+NAKAMA_SERVER_KEY=***REDACTED***
+NAKAMA_HTTP_KEY=***REDACTED***
+LOG_LEVEL=***REDACTED***
+NAKAMA_SESSION_REFRESH_ENCRYPTION_KEY=***REDACTED***
+NAKAMA_CONSOLE_USERNAME=***REDACTED***
+NAKAMA_CONSOLE_PASSWORD=***REDACTED***
+NAKAMA_CONSOLE_SIGNING_KEY=***REDACTED***
+NAKAMA_SOCKET_SERVER_KEY=***REDACTED***
+NAKAMA_SESSION_ENCRYPTION_KEY=***REDACTED***
+TURN_TIMER_SECONDS=***REDACTED***
+TELEGRAM_BOT_TOKEN=***REDACTED***
+TELEGRAM_BOT_TOKEN=***REDACTED***
+GRAFANA_ADMIN_PASSWORD=***REDACTED***
+
+═══════════════════════════════════════════════════════════════════
+  DOCKER STATUS
+═══════════════════════════════════════════════════════════════════
+
+NAME         IMAGE                      COMMAND                  SERVICE      CREATED          STATUS                    PORTS
+grafana      grafana/grafana:11.0.0     "/run.sh"                grafana      13 minutes ago   Up 13 minutes             127.0.0.1:3000->3000/tcp
+nakama       heroiclabs/nakama:3.37.0   "/bin/sh -ecx '/naka…"   nakama       13 minutes ago   Up 13 minutes (healthy)   127.0.0.1:7349-7351->7349-7351/tcp, 127.0.0.1:9100->9100/tcp
+postgres     postgres:16.8-alpine       "docker-entrypoint.s…"   postgres     13 minutes ago   Up 13 minutes (healthy)   127.0.0.1:5432->5432/tcp
+prometheus   prom/prometheus:v2.53.0    "/bin/prometheus --c…"   prometheus   13 minutes ago   Up 13 minutes             127.0.0.1:9090->9090/tcp
+
+───── Backgammon logs ─────
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.348Z","caller":"server/runtime.go:667","msg":"Initialising runtime","path":"/nakama/data/modules"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.349Z","caller":"server/runtime_go.go:2967","msg":"Initialising Go runtime provider","path":"/nakama/data/modules"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.353Z","caller":"server/leaderboard_rank_cache.go:201","msg":"Leaderboard rank cache initialization completed successfully","cached":["backgammon_wins"],"skipped":[],"duration":"5.230295ms"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"nakama_server/main.go:24","msg":"🎲 Backgammon server module loading...","runtime":"go"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"nakama_server/main.go:70","msg":"✅ Backgammon server module loaded successfully.","runtime":"go"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime_go.go:2991","msg":"Go runtime modules loaded"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime_lua.go:119","msg":"Initialising Lua runtime provider","path":"/nakama/data/modules"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime_lua.go:1276","msg":"Lua runtime modules loaded"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime_javascript.go:654","msg":"Initialising JavaScript runtime provider","path":"/nakama/data/modules","entrypoint":""}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime_javascript.go:1775","msg":"JavaScript runtime modules loaded"}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime.go:766","msg":"Found runtime modules","count":1,"modules":["backgammon.so"]}
+nakama  | {"level":"info","ts":"2026-12-24T07:57:45.359Z","caller":"server/runtime.go:2779","msg":"Registered Go runtime Match creation function invocation","name":"backgammon"}
+
+═══════════════════════════════════════════════════════════════════
+  SUMMARY
+═══════════════════════════════════════════════════════════════════
+Total Go files: 28 + main.go
+Total lines: 4043
+Dump size: 4346 lines

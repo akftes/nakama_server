@@ -1,0 +1,2044 @@
+========== PROJECT ARCHITECTURE REPORT ==========
+Tue Dec 15 01:17:31 PM +0330 2026
+/run/media/blackhat/12F0B6C0F0B6A8FD/Projects/nakama-server
+
+========== DIRECTORY TREE ==========
+.
+├── backgammon.so
+├── .cookie
+├── docker-compose.yml
+├── Dockerfile.build
+├── .dockerignore
+├── docs
+├── .editorconfig
+├── .env
+├── .env.bak
+├── .env.example
+├── .gitignore
+├── go.mod
+├── go.sum
+├── internal
+│   ├── bootstrap
+│   ├── config
+│   │   └── constants.go
+│   ├── domain
+│   │   ├── backgammon
+│   │   │   ├── board.go
+│   │   │   ├── board_test.go
+│   │   │   ├── dice.go
+│   │   │   ├── errors.go
+│   │   │   ├── game.go
+│   │   │   └── move.go
+│   │   └── wallet
+│   ├── match
+│   │   ├── handler.go
+│   │   └── settlement.go
+│   ├── matchmaking
+│   │   ├── handler.go
+│   │   └── idempotent.go
+│   ├── observability
+│   ├── reconcile
+│   │   └── reconcile.go
+│   ├── rpc
+│   │   ├── register.go
+│   │   └── start_game.go
+│   ├── security
+│   │   ├── hooks.go
+│   │   ├── ratelimit.go
+│   │   └── validation.go
+│   └── transport
+│       ├── codec.go
+│       └── messages.go
+├── local.yml
+├── main.go
+├── Makefile
+├── modules
+│   └── backgammon.so
+├── project_architecture_report.txt
+├── project_dump.txt
+├── README.md
+├── scaffold.sh
+├── test_game_full.py
+├── test_matchmaker.py
+└── tests
+    ├── integration
+    └── unit
+        ├── domain
+        └── transport
+
+21 directories, 41 files
+
+========== FILE INVENTORY ==========
+./.cookie
+./.dockerignore
+./.editorconfig
+./.env
+./.env.bak
+./.env.example
+./.gitignore
+./backgammon.so
+./docker-compose.yml
+./Dockerfile.build
+./go.mod
+./go.sum
+./internal/config/constants.go
+./internal/domain/backgammon/board.go
+./internal/domain/backgammon/board_test.go
+./internal/domain/backgammon/dice.go
+./internal/domain/backgammon/errors.go
+./internal/domain/backgammon/game.go
+./internal/domain/backgammon/move.go
+./internal/match/handler.go
+./internal/match/settlement.go
+./internal/matchmaking/handler.go
+./internal/matchmaking/idempotent.go
+./internal/reconcile/reconcile.go
+./internal/rpc/register.go
+./internal/rpc/start_game.go
+./internal/security/hooks.go
+./internal/security/ratelimit.go
+./internal/security/validation.go
+./internal/transport/codec.go
+./internal/transport/messages.go
+./local.yml
+./main.go
+./Makefile
+./modules/backgammon.so
+./project_architecture_report.txt
+./project_dump.txt
+./README.md
+./scaffold.sh
+./test_game_full.py
+./test_matchmaker.py
+
+========== GO MODULE ==========
+module github.com/akftes/nakama_server
+
+go 1.25.5
+
+require github.com/heroiclabs/nakama-common v1.44.2
+
+require google.golang.org/protobuf v1.36.11 // indirect
+
+========== GO SOURCE FILES ==========
+./internal/config/constants.go
+package config
+
+// OpCodeهای پروتکل کلاینت↔سرور.
+const (
+	OpGameStart          int64 = 1
+	OpGameAborted        int64 = 2
+	OpDiceRolled         int64 = 3
+	OpMoveApplied        int64 = 4
+	OpGameEnded          int64 = 5
+	OpError              int64 = 6
+	OpPlayerDisconnected int64 = 7
+)
+
+// محدودیت‌های امنیتی.
+const (
+	MaxBetAmount          int64 = 10_000
+	MinBetAmount          int64 = 1
+	MaxMessageBytes             = 4096
+	MatchTickRate               = 1
+	DisconnectGraceSeconds      = 30
+)
+./internal/domain/backgammon/board.go
+package backgammon
+
+import "fmt"
+
+const (
+	BoardSize         = 24
+	BarIndex          = 24
+	BorneOffIndex     = 25
+	CheckersPerPlayer = 15
+)
+
+// Board: مثبت = مهره سفید (بازیکن ۱)، منفی = مهره سیاه (بازیکن ۲).
+// Board[0] = خانه ۱، Board[23] = خانه ۲۴.
+// Board[24] = میله (Bar)، Board[25] = مهره خارج‌شده.
+type Board [26]int
+
+// NewBoard چیدمان اولیه استاندارد تخته نرد.
+func NewBoard() Board {
+	var b Board
+	b[0] = 2
+	b[11] = 5
+	b[16] = 3
+	b[18] = 5
+	b[23] = -2
+	b[12] = -5
+	b[7] = -3
+	b[5] = -5
+	return b
+}
+
+func (b Board) Clone() Board { return b }
+
+// Validate بررسی می‌کند تعداد مهره‌ها ۱۵ برای هر طرف باشد.
+func (b Board) Validate() error {
+	white, black := 0, 0
+	for _, v := range b[:BarIndex] {
+		if v > 0 {
+			white += v
+		} else {
+			black += -v
+		}
+	}
+	if b[BarIndex] > 0 {
+		white += b[BarIndex]
+	} else {
+		black += -b[BarIndex]
+	}
+	white += b[BorneOffIndex]
+	black += -b[BorneOffIndex]
+
+	if white != CheckersPerPlayer || black != CheckersPerPlayer {
+		return fmt.Errorf("invalid board: white=%d, black=%d", white, black)
+	}
+	return nil
+}
+
+// CountBorneOff تعداد مهره‌های خارج‌شده‌ی یک بازیکن را برمی‌گرداند.
+// player = 1 (سفید) یا -1 (سیاه)
+func (b Board) CountBorneOff(player int) int {
+	if player == 1 {
+		return b[BorneOffIndex]
+	}
+	return -b[BorneOffIndex]
+}
+
+// AllInHome بررسی می‌کند آیا همه‌ی مهره‌های یک بازیکن در خانه‌ی خودش هستند.
+func (b Board) AllInHome(player int) bool {
+	// سفید: خانه‌های 0-5 (شاخص)
+	// سیاه: خانه‌های 18-23 (شاخص)
+	if b[BarIndex] != 0 && ((player == 1 && b[BarIndex] > 0) || (player == -1 && b[BarIndex] < 0)) {
+		return false
+	}
+	for i := 0; i < BoardSize; i++ {
+		if player == 1 {
+			if i >= 6 && b[i] > 0 {
+				return false
+			}
+		} else {
+			if i < 18 && b[i] < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+./internal/domain/backgammon/board_test.go
+package backgammon
+
+import "testing"
+
+func TestNewBoard(t *testing.T) {
+	b := NewBoard()
+	if err := b.Validate(); err != nil {
+		t.Fatalf("invalid board: %v", err)
+	}
+	if b[0] != 2 || b[11] != 5 || b[23] != -2 {
+		t.Fatal("initial setup wrong")
+	}
+}
+
+func TestRollDice(t *testing.T) {
+	g := NewGame(Player1)
+	dice, err := g.RollDice()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dice) < 2 {
+		t.Fatalf("expected 2+ dice, got %d", len(dice))
+	}
+}
+
+func TestBasicMove(t *testing.T) {
+	g := NewGame(Player1)
+	g.Dice = []int{3, 5}
+	// حرکت از 0 به -1 معنی ندارد (سفید از بالا به پایین)
+	// از 16 به 13 با تاس 3
+	before := g.Board[16]
+	result, err := g.ApplyMove(Player1, 16, 13)
+	if err != nil {
+		t.Fatalf("move failed: %v", err)
+	}
+	if g.Board[16] != before-1 {
+		t.Fatal("source not decremented")
+	}
+	if result == nil {
+		t.Fatal("no result")
+	}
+}
+./internal/domain/backgammon/dice.go
+package backgammon
+
+import (
+	"crypto/rand"
+	"math/big"
+)
+
+// SecureRoll یک تاس ۶ وجهی با crypto/rand تولید می‌کند.
+// 🔒 هرگز از math/rand استفاده نکنید: قابل پیش‌بینی است.
+func SecureRoll() (int, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(6))
+	if err != nil {
+		return 0, err
+	}
+	return int(n.Int64()) + 1, nil
+}
+
+// SecureRollPair دو تاس می‌ریزد. اگر دابل بود، ۴ مقدار برمی‌گرداند
+// (طبق قوانین تخته نرد، دابل چهار بار قابل استفاده است).
+func SecureRollPair() ([]int, error) {
+	d1, err := SecureRoll()
+	if err != nil {
+		return nil, err
+	}
+	d2, err := SecureRoll()
+	if err != nil {
+		return nil, err
+	}
+	if d1 == d2 {
+		return []int{d1, d1, d1, d1}, nil
+	}
+	return []int{d1, d2}, nil
+}
+./internal/domain/backgammon/errors.go
+package backgammon
+
+import "errors"
+
+var (
+	ErrInvalidMove       = errors.New("invalid move")
+	ErrNotYourTurn       = errors.New("not your turn")
+	ErrGameOver          = errors.New("game is over")
+	ErrDiceAlreadyRolled = errors.New("dice already rolled this turn")
+)
+./internal/domain/backgammon/game.go
+package backgammon
+
+// Player1 = سفید (index مثبت)، Player2 = سیاه (index منفی)
+const (
+	Player1 = 1
+	Player2 = -1
+)
+
+// Game وضعیت کامل یک بازی تخته نرد.
+type Game struct {
+	Board       Board
+	CurrentTurn int   // Player1 یا Player2
+	Dice        []int // تاس‌های باقی‌مانده در نوبت جاری
+	Winner      int   // 0 = بازی ادامه دارد، Player1/Player2 = برنده
+}
+
+// NewGame بازی جدید با چیدمان اولیه.
+func NewGame(firstPlayer int) *Game {
+	return &Game{
+		Board:       NewBoard(),
+		CurrentTurn: firstPlayer,
+		Dice:        nil,
+		Winner:      0,
+	}
+}
+
+// RollDice تاس می‌ریزد (فقط اگر قبلاً تاس ریخته نشده باشد).
+func (g *Game) RollDice() ([]int, error) {
+	if len(g.Dice) > 0 {
+		return nil, ErrDiceAlreadyRolled
+	}
+	if g.Winner != 0 {
+		return nil, ErrGameOver
+	}
+	dice, err := SecureRollPair()
+	if err != nil {
+		return nil, err
+	}
+	g.Dice = dice
+	return dice, nil
+}
+
+// ApplyMove حرکت را اعمال می‌کند.
+func (g *Game) ApplyMove(player, from, to int) (*MoveResult, error) {
+	if g.Winner != 0 {
+		return nil, ErrGameOver
+	}
+	if player != g.CurrentTurn {
+		return nil, ErrNotYourTurn
+	}
+	if len(g.Dice) == 0 {
+		return nil, ErrNoMatchingDie
+	}
+
+	result, err := g.Board.ApplyMove(player, from, to, g.Dice)
+	if err != nil {
+		return nil, err
+	}
+
+	g.Board = result.Board
+	g.Dice = result.Dice
+
+	// بررسی برد
+	if g.Board.CountBorneOff(Player1) == CheckersPerPlayer {
+		g.Winner = Player1
+	} else if g.Board.CountBorneOff(Player2) == CheckersPerPlayer {
+		g.Winner = Player2
+	}
+
+	// اگر تاس تمام شد، نوبت عوض شود
+	/*if len(g.Dice) == 0 {
+		g.endTurn()
+	}*/
+
+	return result, nil
+}
+
+// EndTurn پایان نوبت جاری و انتقال به بازیکن بعدی.
+func (g *Game) EndTurn() {
+	if g.Winner == 0 {
+		g.endTurn()
+	}
+}
+
+func (g *Game) endTurn() {
+	g.Dice = nil
+	if g.CurrentTurn == Player1 {
+		g.CurrentTurn = Player2
+	} else {
+		g.CurrentTurn = Player1
+	}
+}
+
+// HasMovesLeft بررسی می‌کند آیا حرکت معتبری با تاس‌های موجود برای بازیکن جاری وجود دارد.
+func (g *Game) HasMovesLeft() bool {
+	if len(g.Dice) == 0 {
+		return false
+	}
+	player := g.CurrentTurn
+	for from := 0; from <= BarIndex; from++ {
+		for _, die := range g.Dice {
+			var to int
+			if from == BarIndex {
+				if player == Player1 {
+					to = 24 - die
+				} else {
+					to = die - 1
+				}
+			} else {
+				to = from - die*player
+			}
+			if to == -1 || (to >= 0 && to < BoardSize) {
+				if _, err := g.Board.ApplyMove(player, from, to, []int{die}); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+./internal/domain/backgammon/move.go
+package backgammon
+
+import "errors"
+
+var (
+	ErrNotYourChecker    = errors.New("not your checker")
+	ErrNoCheckerAtPoint  = errors.New("no checker at source point")
+	ErrBlocked           = errors.New("destination is blocked")
+	ErrInvalidDirection  = errors.New("invalid direction")
+	ErrNoMatchingDie     = errors.New("no die matches this move")
+	ErrMustEnterFromBar  = errors.New("must enter checkers from bar first")
+	ErrCannotBearOff     = errors.New("cannot bear off yet")
+	ErrInvalidBearOff    = errors.New("invalid bear off")
+	ErrInvalidCoordinate = errors.New("invalid coordinate")
+)
+
+// MoveResult نتیجه‌ی یک حرکت معتبر.
+type MoveResult struct {
+	Board       Board
+	Dice        []int // تاس‌های باقی‌مانده پس از مصرف
+	Hit         bool  // آیا حریف به میله فرستاده شد؟
+	BorneOff    bool  // آیا مهره خارج شد؟
+}
+
+// ApplyMove یک حرکت را اعتبارسنجی و اعمال می‌کند.
+// player: 1 برای سفید، -1 برای سیاه
+// from: شاخص مبدأ (0-23)، یا BarIndex برای ورود از میله
+// to: شاخص مقصد (0-23)، یا -1 برای bear off
+// dice: آرایه‌ی تاس‌های موجود
+func (b Board) ApplyMove(player int, from, to int, dice []int) (*MoveResult, error) {
+	if len(dice) == 0 {
+		return nil, ErrNoMatchingDie
+	}
+
+	// بررسی میله: اگر مهره روی میله دارید، اول باید وارد کنید
+	if b[BarIndex]*player > 0 && from != BarIndex {
+		return nil, ErrMustEnterFromBar
+	}
+
+	// ورود از میله
+	if from == BarIndex {
+		return applyBarEntry(b, player, to, dice)
+	}
+
+	// bear off
+	if to == -1 {
+		return applyBearOff(b, player, from, dice)
+	}
+
+	// حرکت عادی
+	return applyRegularMove(b, player, from, to, dice)
+}
+
+func applyRegularMove(b Board, player, from, to int, dice []int) (*MoveResult, error) {
+	if from < 0 || from >= BoardSize || to < 0 || to >= BoardSize {
+		return nil, ErrInvalidCoordinate
+	}
+	// مالکیت مبدأ
+	if b[from]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	// جهت: سفید از بالا به پایین، سیاه از پایین به بالا
+	distance := to - from
+	if player == 1 && distance >= 0 {
+		return nil, ErrInvalidDirection
+	}
+	if player == -1 && distance <= 0 {
+		return nil, ErrInvalidDirection
+	}
+	absDistance := distance
+	if absDistance < 0 {
+		absDistance = -absDistance
+	}
+	// تطبیق تاس
+	dieIdx := -1
+	for i, d := range dice {
+		if d == absDistance {
+			dieIdx = i
+			break
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+	// مقصد: نمی‌توان روی ۲+ مهره حریف نشست
+	if b[to]*player < -1 {
+		return nil, ErrBlocked
+	}
+
+	// اعمال
+	newBoard := b
+	hit := false
+	if b[to]*player == -1 {
+		// ضربه: فرستادن حریف به میله
+		newBoard[to] = 0
+		if player == 1 {
+			newBoard[BarIndex]--
+		} else {
+			newBoard[BarIndex]++
+		}
+		hit = true
+	}
+	newBoard[from] -= player
+	newBoard[to] += player
+
+	newDice := removeDie(dice, dieIdx)
+	return &MoveResult{Board: newBoard, Dice: newDice, Hit: hit}, nil
+}
+
+func applyBarEntry(b Board, player, to int, dice []int) (*MoveResult, error) {
+	if b[BarIndex]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	if to < 0 || to >= BoardSize {
+		return nil, ErrInvalidCoordinate
+	}
+	// سفید وارد خانه 18-23 می‌شود، سیاه وارد 0-5
+	if player == 1 && (to < 18 || to > 23) {
+		return nil, ErrInvalidCoordinate
+	}
+	if player == -1 && (to < 0 || to > 5) {
+		return nil, ErrInvalidCoordinate
+	}
+	// فاصله = تاس
+		// فاصله = تاس
+	// سفید: die = 24 - to (چون to = 24 - die)
+	// سیاه: die = to + 1 (چون to = die - 1)
+	var absDistance int
+	if player == 1 {
+		absDistance = 24 - to
+	} else {
+		absDistance = to + 1
+	}
+	
+	dieIdx := -1
+	for i, d := range dice {
+		if d == absDistance {
+			dieIdx = i
+			break
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+	if b[to]*player < -1 {
+		return nil, ErrBlocked
+	}
+
+	newBoard := b
+	hit := false
+	if b[to]*player == -1 {
+		newBoard[to] = 0
+		if player == 1 {
+			newBoard[BarIndex]--
+		} else {
+			newBoard[BarIndex]++
+		}
+		hit = true
+	}
+	newBoard[BarIndex] -= player
+	newBoard[to] += player
+
+	return &MoveResult{Board: newBoard, Dice: removeDie(dice, dieIdx), Hit: hit}, nil
+}
+
+func applyBearOff(b Board, player, from int, dice []int) (*MoveResult, error) {
+	if !b.AllInHome(player) {
+		return nil, ErrCannotBearOff
+	}
+	if b[from]*player <= 0 {
+		return nil, ErrNoCheckerAtPoint
+	}
+	// بررسی اینکه from در محدوده‌ی خانه‌ی خودی باشد
+	if player == 1 && from >= 6 {
+		return nil, ErrInvalidBearOff
+	}
+	if player == -1 && from < 18 {
+		return nil, ErrInvalidBearOff
+	}
+
+	// فاصله‌ی دقیق یا بالاتر از تاس (اگر بالاترین مهره در آن نقطه باشد)
+	var exactDistance int
+	if player == 1 {
+		exactDistance = from + 1
+	} else {
+		exactDistance = 24 - from
+	}
+
+	dieIdx := -1
+	for i, d := range dice {
+		if d == exactDistance {
+			dieIdx = i
+			break
+		}
+	}
+	// اگر تاس دقیق نبود، از تاس بالاتر می‌توان استفاده کرد اگر بالاترین مهره باشد
+	if dieIdx == -1 {
+		// بررسی اینکه آیا from بالاترین مهره است
+		isHighest := true
+		if player == 1 {
+			for i := 0; i < from; i++ {
+				if b[i] > 0 {
+					isHighest = false
+					break
+				}
+			}
+		} else {
+			for i := from + 1; i < BoardSize; i++ {
+				if b[i] < 0 {
+					isHighest = false
+					break
+				}
+			}
+		}
+		if isHighest {
+			for i, d := range dice {
+				if d > exactDistance {
+					dieIdx = i
+					break
+				}
+			}
+		}
+	}
+	if dieIdx == -1 {
+		return nil, ErrNoMatchingDie
+	}
+
+	newBoard := b
+	newBoard[from] -= player
+	newBoard[BorneOffIndex] += player
+
+	return &MoveResult{Board: newBoard, Dice: removeDie(dice, dieIdx), BorneOff: true}, nil
+}
+
+func removeDie(dice []int, idx int) []int {
+	if idx < 0 || idx >= len(dice) {
+		return dice
+	}
+	result := make([]int, 0, len(dice)-1)
+	result = append(result, dice[:idx]...)
+	result = append(result, dice[idx+1:]...)
+	return result
+}
+./internal/match/handler.go
+kpackage match
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"math/rand"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+	"github.com/akftes/nakama_server/internal/domain/backgammon"
+	"github.com/akftes/nakama_server/internal/security"
+	"github.com/akftes/nakama_server/internal/transport"
+)
+
+const ModuleName = "backgammon"
+
+type matchState struct {
+	Presences      map[string]runtime.Presence
+	PlayerIDs      []string
+	Game           *backgammon.Game
+	BetAmount      int64
+	Winner         string
+	Settled        bool
+	RateLimiter    *security.RateLimiter
+	MatchID        string
+	DisconnectedAt map[string]int64 // 🔒 userID → unix timestamp
+}
+
+func (s *matchState) playerOf(userID string) int {
+	if len(s.PlayerIDs) > 0 && userID == s.PlayerIDs[0] {
+		return backgammon.Player1
+	}
+	if len(s.PlayerIDs) > 1 && userID == s.PlayerIDs[1] {
+		return backgammon.Player2
+	}
+	return 0
+}
+
+func (s *matchState) userIDOf(player int) string {
+	if player == backgammon.Player1 && len(s.PlayerIDs) > 0 {
+		return s.PlayerIDs[0]
+	}
+	if player == backgammon.Player2 && len(s.PlayerIDs) > 1 {
+		return s.PlayerIDs[1]
+	}
+	return ""
+}
+
+func Register(initializer runtime.Initializer) error {
+	return initializer.RegisterMatch(ModuleName, func(
+		ctx context.Context,
+		logger runtime.Logger,
+		db *sql.DB,
+		nk runtime.NakamaModule,
+	) (runtime.Match, error) {
+		return &backgammonMatch{}, nil
+	})
+}
+
+type backgammonMatch struct{}
+
+func (m *backgammonMatch) MatchInit(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	params map[string]interface{},
+) (interface{}, int, string) {
+	betAmount := int64(0)
+	if v, ok := params["bet_amount"]; ok {
+		switch val := v.(type) {
+		case float64:
+			betAmount = int64(val)
+		case int64:
+			betAmount = val
+		}
+	}
+	state := &matchState{
+		Presences:      make(map[string]runtime.Presence),
+		DisconnectedAt: make(map[string]int64),
+		BetAmount:      betAmount,
+		RateLimiter:    security.NewRateLimiter(10, 20),
+	}
+	return state, config.MatchTickRate, ModuleName
+}
+
+func (m *backgammonMatch) MatchJoinAttempt(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presence runtime.Presence,
+	metadata map[string]string,
+) (interface{}, bool, string) {
+	s := state.(*matchState)
+	userID := presence.GetUserId()
+
+	// 🔒 reconnect: کسی که قبلاً در این match بوده، همیشه می‌تواند برگردد
+	if contains(s.PlayerIDs, userID) {
+		return s, true, ""
+	}
+	// 🔒 اگر بازی شروع شده، فقط بازیکنان اصلی می‌توانند join کنند
+	if s.Game != nil {
+		return s, false, "game already started"
+	}
+	// 🔒 ظرفیت
+	if len(s.Presences) >= 2 {
+		return s, false, "match is full"
+	}
+	return s, true, ""
+}
+
+func (m *backgammonMatch) MatchJoin(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presences []runtime.Presence,
+) interface{} {
+	s := state.(*matchState)
+	if mid, ok := ctx.Value(runtime.RUNTIME_CTX_MATCH_ID).(string); ok {
+		s.MatchID = mid
+	}
+	for _, p := range presences {
+		userID := p.GetUserId()
+		s.Presences[userID] = p
+		delete(s.DisconnectedAt, userID) // 🔒 لغو تایمر grace
+		if !contains(s.PlayerIDs, userID) {
+			s.PlayerIDs = append(s.PlayerIDs, userID)
+		}
+		logger.Info("Player %s joined match", userID)
+	}
+
+	if len(s.Presences) == 2 && s.Game == nil {
+		first := backgammon.Player1
+		if rand.Intn(2) == 0 {
+			first = backgammon.Player2
+		}
+		s.Game = backgammon.NewGame(first)
+
+		startData := transport.GameStartData{
+			PlayerIDs:   s.PlayerIDs,
+			CurrentTurn: s.userIDOf(first),
+			Board:       [26]int(s.Game.Board),
+			BetAmount:   s.BetAmount,
+		}
+		data, _ := transport.Encode(&transport.ServerMessage{
+			Type: "game_start",
+			Data: startData,
+		})
+		dispatcher.BroadcastMessage(config.OpGameStart, data, nil, nil, true)
+		logger.Info("Game started. First turn: %s", s.userIDOf(first))
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchLeave(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	presences []runtime.Presence,
+) interface{} {
+	s := state.(*matchState)
+
+	for _, p := range presences {
+		userID := p.GetUserId()
+		delete(s.Presences, userID)
+		s.RateLimiter.Cleanup(userID)
+
+		// 🔒 اگر بازی تمام شده، grace لازم نیست
+		if s.Game == nil || s.Game.Winner != 0 || s.Settled {
+			logger.Info("Player %s left match (game over)", userID)
+			continue
+		}
+
+		// 🔒 ثبت زمان قطع + grace period
+		s.DisconnectedAt[userID] = time.Now().Unix()
+		logger.Info("Player %s disconnected (grace %ds)", userID, config.DisconnectGraceSeconds)
+
+		data, _ := transport.Encode(&transport.ServerMessage{
+			Type: "player_disconnected",
+			Data: map[string]interface{}{
+				"user_id":       userID,
+				"grace_seconds": config.DisconnectGraceSeconds,
+			},
+		})
+		dispatcher.BroadcastMessage(config.OpPlayerDisconnected, data, nil, nil, true)
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchLoop(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	messages []runtime.MatchData,
+) interface{} {
+	s := state.(*matchState)
+
+	// 🔒 چک تایمر grace period در ابتدای هر tick
+	now := time.Now().Unix()
+	for userID, ts := range s.DisconnectedAt {
+		if now-ts >= config.DisconnectGraceSeconds {
+			logger.Info("Grace expired for %s → forfeit", userID)
+			m.forfeitOnDisconnect(ctx, nk, dispatcher, s, logger, userID)
+			delete(s.DisconnectedAt, userID)
+		}
+	}
+
+	for _, msg := range messages {
+		userID := msg.GetUserId()
+
+		if _, ok := s.Presences[userID]; !ok {
+			continue
+		}
+		if !s.RateLimiter.Allow(userID) {
+			logger.Warn("Rate limit exceeded for user %s", userID)
+			continue
+		}
+
+		cm, err := transport.DecodeClientMessage(msg.GetData())
+		if err != nil {
+			logger.Warn("Invalid message from %s: %v", userID, err)
+			continue
+		}
+
+		if s.Game == nil || s.Game.Winner != 0 {
+			continue
+		}
+
+		player := s.playerOf(userID)
+		if player == 0 {
+			continue
+		}
+
+		sender := s.Presences[userID]
+
+		switch cm.Action {
+		case transport.ActionRollDice:
+			m.handleRollDice(dispatcher, s, logger, player, userID, sender)
+		case transport.ActionMovePiece:
+			m.handleMove(ctx, nk, dispatcher, s, logger, player, userID, sender, cm.Data)
+		case transport.ActionForfeit:
+			m.handleForfeit(ctx, nk, dispatcher, s, logger, player, userID)
+		}
+	}
+
+	return s
+}
+
+func (m *backgammonMatch) MatchTerminate(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	graceSeconds int,
+) interface{} {
+	s := state.(*matchState)
+	logger.Info("Match terminating gracefully (grace=%ds)", graceSeconds)
+
+	// 🔒 refund اتمیک اگر بازی تمام نشده و هر دو بازیکن مشخص هستند
+	if s.Game != nil && s.Game.Winner == 0 && !s.Settled && len(s.PlayerIDs) >= 2 {
+		refundKey := "abort:" + s.MatchID
+		payload, _ := json.Marshal(map[string]interface{}{
+			"reason": "server_shutdown", "bet": s.BetAmount,
+		})
+		_, _, err := nk.MultiUpdate(
+			ctx, nil,
+			[]*runtime.StorageWrite{
+				{
+					Collection: "match_settlements", Key: refundKey,
+					UserID: "", Value: string(payload),
+					Version: "*", PermissionRead: 0, PermissionWrite: 0,
+				},
+			},
+			nil,
+			[]*runtime.WalletUpdate{
+				{UserID: s.PlayerIDs[0], Changeset: map[string]int64{"coins": s.BetAmount},
+					Metadata: map[string]interface{}{"reason": "backgammon_abort_refund"}},
+				{UserID: s.PlayerIDs[1], Changeset: map[string]int64{"coins": s.BetAmount},
+					Metadata: map[string]interface{}{"reason": "backgammon_abort_refund"}},
+			},
+			true,
+		)
+		if err != nil {
+			logger.Error("CRITICAL: abort refund failed: %v", err)
+		} else {
+			s.Settled = true
+		}
+	}
+	return s
+}
+
+func (m *backgammonMatch) MatchSignal(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	tick int64,
+	state interface{},
+	data string,
+) (interface{}, string) {
+	return state, ""
+}
+
+func (m *backgammonMatch) handleRollDice(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+) {
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+	dice, err := s.Game.RollDice()
+	if err != nil {
+		logger.Warn("Roll failed: %v", err)
+		return
+	}
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "dice_rolled",
+		Data: transport.DiceRolledData{
+			Dice:     dice,
+			NextTurn: s.userIDOf(s.Game.CurrentTurn),
+			Roller:   userID,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpDiceRolled, data, nil, nil, true)
+	logger.Info("Player %s rolled: %v", userID, dice)
+}
+
+func (m *backgammonMatch) handleMove(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+	sender runtime.Presence,
+	raw json.RawMessage,
+) {
+	if player != s.Game.CurrentTurn {
+		m.sendError(dispatcher, logger, sender, "not_your_turn", "It's not your turn")
+		return
+	}
+	if len(s.Game.Dice) == 0 {
+		m.sendError(dispatcher, logger, sender, "no_dice", "Roll dice first")
+		return
+	}
+	var data transport.MovePieceData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		m.sendError(dispatcher, logger, sender, "invalid_data", "Malformed move")
+		return
+	}
+	result, err := s.Game.ApplyMove(player, data.From, data.To)
+	if err != nil {
+		m.sendError(dispatcher, logger, sender, "invalid_move", err.Error())
+		return
+	}
+
+	if s.Game.Winner != 0 {
+		s.Winner = userID
+		m.broadcastGameEnd(dispatcher, s, logger, "backgammon")
+		m.settle(ctx, nk, logger, s)
+		return
+	}
+
+	// 🔒 FIX: اول EndTurn اگر لازم است، بعد broadcast تا NextTurn درست باشد
+	if len(s.Game.Dice) == 0 || !s.Game.HasMovesLeft() {
+		s.Game.EndTurn()
+	}
+
+	dataOut, _ := transport.Encode(&transport.ServerMessage{
+		Type: "move_applied",
+		Data: transport.MoveAppliedData{
+			From:     data.From,
+			To:       data.To,
+			DieUsed:  0,
+			Board:    [26]int(result.Board),
+			NextTurn: s.userIDOf(s.Game.CurrentTurn),
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpMoveApplied, dataOut, nil, nil, true)
+}
+
+func (m *backgammonMatch) handleForfeit(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	player int,
+	userID string,
+) {
+	opponent := backgammon.Player1
+	if player == backgammon.Player1 {
+		opponent = backgammon.Player2
+	}
+	s.Winner = s.userIDOf(opponent)
+	s.Game.Winner = opponent
+	m.broadcastGameEnd(dispatcher, s, logger, "forfeit")
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) forfeitOnDisconnect(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	disconnectedUserID string,
+) {
+	if s.Settled || s.Game == nil || s.Game.Winner != 0 {
+		return
+	}
+	disconnectedPlayer := s.playerOf(disconnectedUserID)
+	if disconnectedPlayer == 0 {
+		return
+	}
+	var winnerPlayer int
+	if disconnectedPlayer == backgammon.Player1 {
+		winnerPlayer = backgammon.Player2
+	} else {
+		winnerPlayer = backgammon.Player1
+	}
+	s.Winner = s.userIDOf(winnerPlayer)
+	s.Game.Winner = winnerPlayer
+	m.broadcastGameEnd(dispatcher, s, logger, "disconnect")
+	m.settle(ctx, nk, logger, s)
+}
+
+func (m *backgammonMatch) broadcastGameEnd(
+	dispatcher runtime.MatchDispatcher,
+	s *matchState,
+	logger runtime.Logger,
+	reason string,
+) {
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "game_ended",
+		Data: transport.GameEndedData{
+			Winner: s.Winner,
+			Reason: reason,
+		},
+	})
+	dispatcher.BroadcastMessage(config.OpGameEnded, data, nil, nil, true)
+	logger.Info("Game ended. Winner: %s, Reason: %s", s.Winner, reason)
+}
+
+func (m *backgammonMatch) sendError(
+	dispatcher runtime.MatchDispatcher,
+	logger runtime.Logger,
+	sender runtime.Presence,
+	code, message string,
+) {
+	if sender == nil {
+		return
+	}
+	data, _ := transport.Encode(&transport.ServerMessage{
+		Type: "error",
+		Data: transport.ErrorData{Code: code, Message: message},
+	})
+	dispatcher.BroadcastMessage(config.OpError, data, []runtime.Presence{sender}, nil, true)
+}
+
+func (m *backgammonMatch) settle(
+	ctx context.Context,
+	nk runtime.NakamaModule,
+	logger runtime.Logger,
+	s *matchState,
+) {
+	if s.Settled || nk == nil || s.Winner == "" {
+		return
+	}
+	s.Settled = true
+
+	var loserID string
+	if len(s.PlayerIDs) >= 2 {
+		if s.Winner == s.PlayerIDs[0] {
+			loserID = s.PlayerIDs[1]
+		} else {
+			loserID = s.PlayerIDs[0]
+		}
+	}
+
+	if err := settleIdempotent(ctx, logger, nk, s.MatchID, s.Winner, loserID, s.BetAmount, "backgammon"); err != nil {
+		logger.Warn("Settlement skipped (match=%s): %v", s.MatchID, err)
+		return
+	}
+	logger.Info("Settlement complete: match=%s, winner=%s, amount=%d",
+		s.MatchID, s.Winner, s.BetAmount*2)
+}
+
+func contains(slice []string, item string) bool {
+	for _, s := range slice {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+./internal/match/settlement.go
+package match
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const settlementCollection = "match_settlements"
+
+// settleIdempotent واریز جایزه به برنده، فقط یک بار.
+// اگر قبلاً تسویه شده باشد، storage write با Version="*" شکست می‌خورد
+// و هیچ سکه‌ای واریز نمی‌شود.
+func settleIdempotent(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	matchID, winnerID, loserID string,
+	betAmount int64,
+	reason string,
+) error {
+	settlementKey := matchID // هر match فقط یک بار تسویه می‌شود
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"winner":   winnerID,
+		"loser":    loserID,
+		"bet":      betAmount,
+		"reason":   reason,
+	})
+
+	// 🔒 MultiUpdate: ثبت claim + واریز در یک تراکنش.
+	// اگر claim از قبل وجود داشته باشد → کل تراکنش rollback.
+	_, _, err := nk.MultiUpdate(
+		ctx,
+		nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection:      settlementCollection,
+				Key:             settlementKey,
+				UserID:          "",
+				Value:           string(payload),
+				Version:         "*", // 🔒 فقط-ایجاد
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{
+				UserID:    winnerID,
+				Changeset: map[string]int64{"coins": betAmount * 2},
+				Metadata: map[string]interface{}{
+					"reason": "backgammon_win",
+					"match":  matchID,
+					"bet":    betAmount,
+				},
+			},
+		},
+		true,
+	)
+
+	if err != nil {
+		// یا قبلاً تسویه شده، یا خطای DB
+		logger.Warn("Settlement skipped (match=%s, winner=%s): %v", matchID, winnerID, err)
+		return err
+	}
+	logger.Info("Settled: match=%s, winner=%s, amount=%d", matchID, winnerID, betAmount*2)
+	return nil
+}
+./internal/matchmaking/handler.go
+package matchmaking
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+	"github.com/akftes/nakama_server/internal/match"
+)
+
+func Register(initializer runtime.Initializer) error {
+	return initializer.RegisterMatchmakerMatched(matchmakerMatched)
+}
+
+// matchmakerMatched وقتی Nakama دو بازیکن با معیار یکسان پیدا کرد اجرا می‌شود.
+//
+// 🔒 کسر سکه به صورت اتمیک:
+//   - WalletsUpdate همه‌ی به‌روزرسانی‌ها را در یک تراکنش DB انجام می‌دهد.
+//   - اگر موجودی هر یک از دو بازیکن کافی نباشد، کل batch شکست می‌خورد
+//     و هیچ سکه‌ای از هیچ‌کدام کسر نمی‌شود.
+//   - updateLedger=true باعث ثبت هر تغییر در wallet_ledger می‌شود (audit trail).
+func matchmakerMatched(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	entries []runtime.MatchmakerEntry,
+) (string, error) {
+	if len(entries) != 2 {
+		logger.Warn("Expected 2 entries, got %d", len(entries))
+		return "", nil
+	}
+
+	betA := extractBet(entries[0])
+	betB := extractBet(entries[1])
+	if betA != betB || betA <= 0 {
+		logger.Warn("Bet mismatch: %d vs %d", betA, betB)
+		return "", nil
+	}
+	if betA < config.MinBetAmount || betA > config.MaxBetAmount {
+		logger.Warn("Bet out of range: %d", betA)
+		return "", nil
+	}
+
+	userA := entries[0].GetPresence().GetUserId()
+	userB := entries[1].GetPresence().GetUserId()
+	if userA == "" || userB == "" || userA == userB {
+		logger.Warn("Invalid users: %q, %q", userA, userB)
+		return "", nil
+	}
+
+	// 🔒 کسر اتمیک از هر دو بازیکن در یک تراکنش.
+	updates := []*runtime.WalletUpdate{
+		{
+			UserID:    userA,
+			Changeset: map[string]int64{"coins": -betA},
+			Metadata: map[string]interface{}{
+				"reason": "backgammon_bet",
+				"bet":    betA,
+			},
+		},
+		{
+			UserID:    userB,
+			Changeset: map[string]int64{"coins": -betA},
+			Metadata: map[string]interface{}{
+				"reason": "backgammon_bet",
+				"bet":    betA,
+			},
+		},
+	}
+
+	if _, err := nk.WalletsUpdate(ctx, updates, true); err != nil {
+		// یا موجودی یکی کافی نبوده، یا خطای DB.
+		// در هر صورت: هیچ سکه‌ای کسر نشده است.
+		logger.Warn("Atomic deduction failed (bet=%d, users=%s,%s): %v",
+			betA, userA, userB, err)
+		return "", nil
+	}
+
+	// ساخت match — فقط بعد از کسر موفق.
+	matchID, err := nk.MatchCreate(ctx, match.ModuleName, map[string]interface{}{
+		"bet_amount": betA,
+	})
+	if err != nil {
+		logger.Error("MatchCreate failed: %v — refunding both atomically", err)
+		// 🔒 refund اتمیک هر دو بازیکن
+		refunds := []*runtime.WalletUpdate{
+			{
+				UserID:    userA,
+				Changeset: map[string]int64{"coins": betA},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund"},
+			},
+			{
+				UserID:    userB,
+				Changeset: map[string]int64{"coins": betA},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund"},
+			},
+		}
+		if _, rerr := nk.WalletsUpdate(ctx, refunds, true); rerr != nil {
+			logger.Error("CRITICAL: atomic refund failed: %v", rerr)
+		}
+		return "", nil
+	}
+
+	logger.Info("Match %s created: bet=%d, users=[%s,%s]", matchID, betA, userA, userB)
+	return matchID, nil
+}
+
+func extractBet(e runtime.MatchmakerEntry) int64 {
+	props := e.GetProperties()
+	if props == nil {
+		return 0
+	}
+	v, ok := props["bet_amount"]
+	if !ok {
+		return 0
+	}
+	switch val := v.(type) {
+	case float64:
+		return int64(val)
+	case int64:
+		return val
+	}
+	return 0
+}
+./internal/matchmaking/idempotent.go
+package matchmaking
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"sort"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const idempotencyCollection = "match_idempotency"
+
+// idempotencyKey از ticketهای دو بازیکن یک کلید پایدار می‌سازد.
+func idempotencyKey(ticketA, ticketB string) string {
+	keys := []string{ticketA, ticketB}
+	sort.Strings(keys)
+	h := sha256.Sum256([]byte(keys[0] + "|" + keys[1]))
+	return hex.EncodeToString(h[:])
+}
+
+// atomicDeductAndCreateMatch کسر اتمیک + ثبت idempotency + ساخت match.
+// 🔒 MultiUpdate همه‌ی مراحل را در یک تراکنش DB انجام می‌دهد.
+// اگر idempotency key از قبل وجود داشته باشد (retry) → کل عملیات rollback.
+// اگر موجودی کافی نباشد → کل عملیات rollback.
+func atomicDeductAndCreateMatch(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	userA, userB, ticketA, ticketB string,
+	betAmount int64,
+) (string, error) {
+	key := idempotencyKey(ticketA, ticketB)
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"user_a":     userA,
+		"user_b":     userB,
+		"bet_amount": betAmount,
+		"status":     "matched",
+	})
+
+	// 🔒 MultiUpdate اتمیک:
+	//   - کسر سکه از هر دو بازیکن
+	//   - نوشتن storage object با Version="*" (فقط-ایجاد)
+	//   - ثبت ledger برای audit
+	_, _, err := nk.MultiUpdate(
+		ctx,
+		nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection:      idempotencyCollection,
+				Key:             key,
+				UserID:          "",
+				Value:           string(payload),
+				Version:         "*",
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{
+				UserID:    userA,
+				Changeset: map[string]int64{"coins": -betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_bet", "match_key": key},
+			},
+			{
+				UserID:    userB,
+				Changeset: map[string]int64{"coins": -betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_bet", "match_key": key},
+			},
+		},
+		true,
+	)
+	if err != nil {
+		// دلایل ممکن: موجودی ناکافی، retry (key تکراری)، یا خطای DB.
+		// در هر سه حالت: هیچ سکه‌ای کسر نشده است.
+		logger.Warn("Atomic deduct failed (key=%s, bet=%d): %v", key, betAmount, err)
+		return "", err
+	}
+
+	matchID, err := nk.MatchCreate(ctx, "backgammon", map[string]interface{}{
+		"bet_amount":  betAmount,
+		"idempotency": key,
+	})
+	if err != nil {
+		logger.Error("MatchCreate failed: %v — refunding atomically", err)
+		refundAtomic(ctx, logger, nk, userA, userB, betAmount, key)
+		return "", err
+	}
+	return matchID, nil
+}
+
+// refundAtomic برگرداندن سکه در صورت شکست MatchCreate (idempotent).
+func refundAtomic(
+	ctx context.Context,
+	logger runtime.Logger,
+	nk runtime.NakamaModule,
+	userA, userB string,
+	betAmount int64,
+	key string,
+) {
+	refundKey := "refund:" + key
+	payload, _ := json.Marshal(map[string]interface{}{
+		"user_a":     userA,
+		"user_b":     userB,
+		"bet_amount": betAmount,
+		"status":     "refunded",
+	})
+	_, _, err := nk.MultiUpdate(
+		ctx,
+		nil,
+		[]*runtime.StorageWrite{
+			{
+				Collection:      idempotencyCollection,
+				Key:             refundKey,
+				UserID:          "",
+				Value:           string(payload),
+				Version:         "*",
+				PermissionRead:  0,
+				PermissionWrite: 0,
+			},
+		},
+		nil,
+		[]*runtime.WalletUpdate{
+			{
+				UserID:    userA,
+				Changeset: map[string]int64{"coins": betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund", "key": key},
+			},
+			{
+				UserID:    userB,
+				Changeset: map[string]int64{"coins": betAmount},
+				Metadata:  map[string]interface{}{"reason": "backgammon_refund", "key": key},
+			},
+		},
+		true,
+	)
+	if err != nil {
+		logger.Error("CRITICAL: atomic refund failed (key=%s): %v", key, err)
+	}
+}
+./internal/reconcile/reconcile.go
+package reconcile
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+const (
+	idempotencyCollection  = "match_idempotency"
+	orphanThresholdSeconds = 120
+)
+
+// ReconcileRPC رکوردهای orphan (سکه کسر شده ولی match ساخته نشده) را refund می‌کند.
+func ReconcileRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	now := time.Now().Unix()
+
+	objs, _, err := nk.StorageList(ctx, "", "", idempotencyCollection, 1000, "")
+	if err != nil {
+		return "", runtime.NewError("storage list failed", 13)
+	}
+
+	refunded := 0
+	for _, obj := range objs {
+		var data map[string]interface{}
+		if err := json.Unmarshal([]byte(obj.Value), &data); err != nil {
+			continue
+		}
+		if _, hasMatch := data["match_id"]; hasMatch {
+			continue
+		}
+		createdAt := obj.CreateTime.AsTime().Unix()
+		if now-createdAt < orphanThresholdSeconds {
+			continue
+		}
+		userA, _ := data["user_a"].(string)
+		userB, _ := data["user_b"].(string)
+		betAmount, _ := data["bet_amount"].(float64)
+		if userA == "" || userB == "" || betAmount <= 0 {
+			continue
+		}
+
+		refundPayload, _ := json.Marshal(map[string]interface{}{
+			"status": "refunded_by_reconcile", "original_key": obj.Key,
+		})
+		_, _, err := nk.MultiUpdate(
+			ctx, nil,
+			[]*runtime.StorageWrite{
+				{
+					Collection: idempotencyCollection,
+					Key:        "refunded:" + obj.Key,
+					UserID:     "",
+					Value:      string(refundPayload),
+					Version:    "*",
+					PermissionRead: 0, PermissionWrite: 0,
+				},
+			},
+			nil,
+			[]*runtime.WalletUpdate{
+				{UserID: userA, Changeset: map[string]int64{"coins": int64(betAmount)},
+					Metadata: map[string]interface{}{"reason": "backgammon_reconcile_refund"}},
+				{UserID: userB, Changeset: map[string]int64{"coins": int64(betAmount)},
+					Metadata: map[string]interface{}{"reason": "backgammon_reconcile_refund"}},
+			},
+			true,
+		)
+		if err != nil {
+			logger.Warn("Reconcile refund failed for key %s: %v", obj.Key, err)
+			continue
+		}
+		refunded++
+		logger.Info("Reconcile refunded key=%s, users=[%s,%s], amount=%d",
+			obj.Key, userA, userB, int64(betAmount))
+	}
+
+	result, _ := json.Marshal(map[string]interface{}{"refunded": refunded})
+	return string(result), nil
+}
+./internal/rpc/register.go
+package rpc
+
+import (
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/reconcile"
+)
+
+func Register(initializer runtime.Initializer) error {
+	if err := initializer.RegisterRpc("start_game", StartGameRPC); err != nil {
+		return err
+	}
+	if err := initializer.RegisterRpc("reconcile", reconcile.ReconcileRPC); err != nil {
+		return err
+	}
+	return nil
+}
+./internal/rpc/start_game.go
+package rpc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/config"
+	"github.com/akftes/nakama_server/internal/security"
+)
+
+var startGameLimiter = security.NewRateLimiter(5, 10)
+
+type StartGameRequest struct {
+	BetAmount int64 `json:"bet_amount"`
+}
+
+type StartGameResponse struct {
+	OK bool `json:"ok"`
+}
+
+func StartGameRPC(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	payload string,
+) (string, error) {
+	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if !ok || userID == "" {
+		return "", runtime.NewError("unauthenticated", 16)
+	}
+
+	// 🔒 Rate limit
+	if !startGameLimiter.Allow(userID) {
+		return "", runtime.NewError("rate limit exceeded", 8)
+	}
+
+	var req StartGameRequest
+	if err := json.Unmarshal([]byte(payload), &req); err != nil {
+		return "", runtime.NewError("invalid payload", 3)
+	}
+
+	if err := security.ValidateBetAmount(req.BetAmount, config.MinBetAmount, config.MaxBetAmount); err != nil {
+		return "", runtime.NewError("invalid bet amount", 3)
+	}
+
+	account, err := nk.AccountGetId(ctx, userID)
+	if err != nil {
+		logger.Error("AccountGetId failed for %s: %v", userID, err)
+		return "", runtime.NewError("failed to read account", 13)
+	}
+	var wallet map[string]int64
+	if account.Wallet != "" {
+		_ = json.Unmarshal([]byte(account.Wallet), &wallet)
+	}
+	if wallet["coins"] < req.BetAmount {
+		return "", runtime.NewError("insufficient coins", 3)
+	}
+
+	out, _ := json.Marshal(StartGameResponse{OK: true})
+	return string(out), nil
+}
+./internal/security/hooks.go
+package security
+
+import (
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+// RegisterSecurityHooks در حال حاضر خالی است.
+// در Nakama v3.44.2، هوک BeforeWalletUpdate وجود ندارد و
+// WalletUpdate فقط از کد سرور قابل فراخوانی است.
+// امنیت کیف پول از طریق اعتبارسنجی در RPCهای مربوطه تضمین می‌شود.
+func RegisterSecurityHooks(initializer runtime.Initializer, logger runtime.Logger) error {
+	return nil
+}
+./internal/security/ratelimit.go
+package security
+
+import (
+	"sync"
+	"time"
+)
+
+// RateLimiter محدودکننده نرخ per-user با الگوریتم Token Bucket.
+type RateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	rate    float64
+	burst   int
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func NewRateLimiter(rate float64, burst int) *RateLimiter {
+	return &RateLimiter{
+		buckets: make(map[string]*bucket),
+		rate:    rate,
+		burst:   burst,
+	}
+}
+
+// Allow بررسی می‌کند آیا کاربر می‌تواند پیام بعدی را بفرستد.
+func (r *RateLimiter) Allow(userID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	b, ok := r.buckets[userID]
+	if !ok {
+		r.buckets[userID] = &bucket{tokens: float64(r.burst - 1), last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.tokens += elapsed * r.rate
+	if b.tokens > float64(r.burst) {
+		b.tokens = float64(r.burst)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Cleanup حافظه‌ی کاربر را آزاد می‌کند (در MatchLeave فراخوانی شود).
+func (r *RateLimiter) Cleanup(userID string) {
+	r.mu.Lock()
+	delete(r.buckets, userID)
+	r.mu.Unlock()
+}
+./internal/security/validation.go
+package security
+
+import "errors"
+
+var ErrInvalidBetAmount = errors.New("invalid bet amount")
+
+// ValidateBetAmount مبلغ شرط را در محدوده مجاز بررسی می‌کند.
+func ValidateBetAmount(amount, min, max int64) error {
+	if amount < min || amount > max {
+		return ErrInvalidBetAmount
+	}
+	return nil
+}
+./internal/transport/codec.go
+package transport
+
+import (
+	"encoding/json"
+	"errors"
+
+	"github.com/akftes/nakama_server/internal/config"
+)
+
+var ErrMessageTooLarge = errors.New("message exceeds size limit")
+
+// DecodeClientMessage ورودی خام را با محدودیت اندازه و whitelist اکشن دیکد می‌کند.
+func DecodeClientMessage(raw []byte) (*ClientMessage, error) {
+	if len(raw) > config.MaxMessageBytes {
+		return nil, ErrMessageTooLarge
+	}
+	var m ClientMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, errors.New("invalid json")
+	}
+	if !m.Action.IsValid() {
+		return nil, errors.New("unknown action")
+	}
+	return &m, nil
+}
+
+// Encode پیام خروجی به JSON.
+func Encode(msg *ServerMessage) ([]byte, error) {
+	return json.Marshal(msg)
+}
+./internal/transport/messages.go
+package transport
+
+import "encoding/json"
+
+// ActionType نوع اکشن ورودی از کلاینت.
+type ActionType string
+
+const (
+	ActionRollDice  ActionType = "roll_dice"
+	ActionMovePiece ActionType = "move_piece"
+	ActionForfeit   ActionType = "forfeit"
+)
+
+// IsValid فقط اکشن‌های whitelist را مجاز می‌داند.
+func (a ActionType) IsValid() bool {
+	switch a {
+	case ActionRollDice, ActionMovePiece, ActionForfeit:
+		return true
+	}
+	return false
+}
+
+// ClientMessage پایه‌ی پیام ورودی از کلاینت.
+type ClientMessage struct {
+	Action ActionType      `json:"action"`
+	Data   json.RawMessage `json:"data,omitempty"`
+}
+
+// MovePieceData داده‌ی حرکت مهره.
+type MovePieceData struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// ServerMessage پایه‌ی پیام خروجی به کلاینت.
+type ServerMessage struct {
+	Type string      `json:"type"`
+	Data interface{} `json:"data,omitempty"`
+}
+
+// GameStartData اطلاعات شروع بازی.
+type GameStartData struct {
+	PlayerIDs   []string `json:"player_ids"`
+	CurrentTurn string   `json:"current_turn"`
+	Board       [26]int  `json:"board"`
+	BetAmount   int64    `json:"bet_amount"`
+}
+
+// DiceRolledData نتیجه تاس.
+type DiceRolledData struct {
+	Dice     []int  `json:"dice"`
+	NextTurn string `json:"next_turn"`
+	Roller   string `json:"roller"`
+}
+
+// MoveAppliedData نتیجه حرکت.
+type MoveAppliedData struct {
+	From     int     `json:"from"`
+	To       int     `json:"to"`
+	DieUsed  int     `json:"die_used"`
+	Board    [26]int `json:"board"`
+	NextTurn string  `json:"next_turn"`
+}
+
+// GameEndedData پایان بازی.
+type GameEndedData struct {
+	Winner string `json:"winner"`
+	Reason string `json:"reason"`
+}
+
+// ErrorData خطا.
+type ErrorData struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+./main.go
+// main.go — نقطه ورود پلاگین Nakama.
+package main
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/heroiclabs/nakama-common/runtime"
+
+	"github.com/akftes/nakama_server/internal/match"
+	"github.com/akftes/nakama_server/internal/matchmaking"
+	"github.com/akftes/nakama_server/internal/rpc"
+	"github.com/akftes/nakama_server/internal/security"
+)
+
+// InitModule توسط Nakama هنگام بارگذاری .so فراخوانی می‌شود.
+func InitModule(
+	ctx context.Context,
+	logger runtime.Logger,
+	db *sql.DB,
+	nk runtime.NakamaModule,
+	initializer runtime.Initializer,
+) error {
+	logger.Info("🎲 Backgammon server module loading...")
+
+	// 1) هوک‌های امنیتی
+	if err := security.RegisterSecurityHooks(initializer, logger); err != nil {
+		logger.Error("Security hooks failed: %v", err)
+		return err
+	}
+
+	// 2) Match Handler (منطق اصلی بازی)
+	if err := match.Register(initializer); err != nil {
+		logger.Error("Match handler failed: %v", err)
+		return err
+	}
+
+	// 3) Matchmaker (اتصال دو بازیکن + کسر اتمیک)
+	if err := matchmaking.Register(initializer); err != nil {
+		logger.Error("Matchmaker failed: %v", err)
+		return err
+	}
+
+	// 4) RPCها (start_game)
+	if err := rpc.Register(initializer); err != nil {
+		logger.Error("RPCs failed: %v", err)
+		return err
+	}
+
+	logger.Info("✅ Backgammon server module loaded successfully.")
+	return nil
+}
+
+// main برای برآورده کردن نیاز کامپایلر Go هنگام ساخت پلاگین.
+func main() {}
+
+========== DOCKER CONFIG ==========
+===== docker-compose.yml =====
+services:
+  postgres:
+    container_name: postgres
+    image: postgres:16.8-alpine
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-nakama}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env}
+    volumes:
+      - data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nakama"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  nakama:
+    container_name: nakama
+    image: heroiclabs/nakama:3.37.0
+    entrypoint:
+      - "/bin/sh"
+      - "-ecx"
+      - >
+        /nakama/nakama migrate up
+        --database.address "postgres:${POSTGRES_PASSWORD}@postgres:5432/nakama" &&
+        exec /nakama/nakama
+        --name nakama1
+        --database.address "postgres:${POSTGRES_PASSWORD}@postgres:5432/nakama"
+        --socket.server_key "${NAKAMA_SOCKET_SERVER_KEY}"
+        --session.encryption_key "${NAKAMA_SESSION_ENCRYPTION_KEY}"
+        --session.refresh_encryption_key "${NAKAMA_SESSION_REFRESH_ENCRYPTION_KEY}"
+        --runtime.http_key "${NAKAMA_HTTP_KEY}"
+        --console.username "${NAKAMA_CONSOLE_USERNAME:-admin}"
+        --console.password "${NAKAMA_CONSOLE_PASSWORD}"
+        --console.signing_key "${NAKAMA_CONSOLE_SIGNING_KEY}"
+        --logger.level "${LOG_LEVEL:-WARN}"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./modules:/nakama/data/modules
+    ports:
+      - "127.0.0.1:7349:7349"
+      - "127.0.0.1:7350:7350"
+      - "127.0.0.1:7351:7351"
+    healthcheck:
+      test: ["CMD", "/nakama/nakama", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  data:
+
+========== SQL FILES ==========
+
+========== NAKAMA REGISTRATIONS ==========
+./internal/match/handler.go:53:	return initializer.RegisterMatch(ModuleName, func(
+./internal/matchmaking/handler.go:14:	return initializer.RegisterMatchmakerMatched(matchmakerMatched)
+./internal/rpc/register.go:10:	if err := initializer.RegisterRpc("start_game", StartGameRPC); err != nil {
+./internal/rpc/register.go:13:	if err := initializer.RegisterRpc("reconcile", reconcile.ReconcileRPC); err != nil {
