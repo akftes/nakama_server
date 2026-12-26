@@ -62,10 +62,17 @@ type GameStartData struct {
 }
 
 type DiceRolledData struct {
-	Dice     []int  `json:"dice"`
-	NextTurn string `json:"next_turn"`
-	Roller   string `json:"roller"`
-	NoMoves  bool   `json:"no_moves,omitempty"`
+	Dice       []int    `json:"dice"`
+	NextTurn   string   `json:"next_turn"`
+	Roller     string   `json:"roller"`
+	NoMoves    bool     `json:"no_moves,omitempty"`
+	ValidMoves []MoveDto `json:"valid_moves,omitempty"` // 🔒 لیست حرکت‌های مجاز
+}
+
+// MoveDto ساختار ساده برای انتقال در JSON.
+type MoveDto struct {
+	From int `json:"from"`
+	To   int `json:"to"`
 }
 
 type MoveAppliedData struct {

@@ -245,3 +245,162 @@ func (g *Game) HasMovesLeft() bool {
 	}
 	return false
 }
+// Move یک حرکت مجاز از مبدأ به مقصد.
+type Move struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// GetValidMoves تمام حرکت‌های مجاز بازیکن را با تاس‌های فعلی برمی‌گرداند.
+// - اگر بازیکن روی میله مهره دارد، فقط ورود از میله مجاز است.
+// - اگر تاس‌های فعلی خالی باشد، لیست خالی برمی‌گرداند.
+// - حرکات Bear-off با `To = -1` نمایش داده می‌شوند.
+func (g *Game) GetValidMoves(player int) []Move {
+	if g.Winner != 0 || len(g.Dice) == 0 || player != g.CurrentTurn {
+		return nil
+	}
+	
+	// اگر روی میله مهره داریم، فقط ورود از میله مجاز است
+	if g.Board[BarIndex]*player > 0 {
+		return g.validBarEntries(player)
+	}
+	
+	// اول حرکات عادی
+	moves := g.validRegularMoves(player)
+	
+	// اگر بازیکن می‌تواند bear-off کند، آن‌ها را هم اضافه کن
+	if g.Board.AllInHome(player) {
+		bearOffs := g.validBearOffs(player)
+		moves = append(moves, bearOffs...)
+	}
+	
+	return moves
+}
+
+// validBarEntries حرکات مجاز برای ورود از میله.
+func (g *Game) validBarEntries(player int) []Move {
+	var result []Move
+	seen := make(map[int]bool) // جلوگیری از تکرار تاس یکسان
+	
+	for _, die := range g.Dice {
+		if seen[die] {
+			continue
+		}
+		seen[die] = true
+		
+		var to int
+		if player == 1 {
+			to = 24 - die
+		} else {
+			to = die - 1
+		}
+		if to < 0 || to >= BoardSize {
+			continue
+		}
+		// مقصد نباید ۲+ مهره حریف داشته باشد
+		if g.Board[to]*player < -1 {
+			continue
+		}
+		result = append(result, Move{From: BarIndex, To: to})
+	}
+	return result
+}
+
+// validRegularMoves حرکات عادی روی صفحه (بدون میله).
+func (g *Game) validRegularMoves(player int) []Move {
+	var result []Move
+	
+	for from := 0; from < BoardSize; from++ {
+		if g.Board[from]*player <= 0 {
+			continue // مهره‌ی خودمان نیست
+		}
+		
+		seen := make(map[int]bool)
+		for _, die := range g.Dice {
+			if seen[die] {
+				continue
+			}
+			seen[die] = true
+			
+			var to int
+			if player == 1 {
+				to = from - die
+			} else {
+				to = from + die
+			}
+			if to < 0 || to >= BoardSize {
+				continue
+			}
+			// مقصد نباید ۲+ مهره حریف داشته باشد
+			if g.Board[to]*player < -1 {
+				continue
+			}
+			result = append(result, Move{From: from, To: to})
+		}
+	}
+	return result
+}
+
+// validBearOffs حرکات مجاز برای خروج مهره از صفحه.
+func (g *Game) validBearOffs(player int) []Move {
+	var result []Move
+	
+	// محدوده‌ی خانه‌ی خودی
+	start, end := 0, 6
+	if player == -1 {
+		start, end = 18, 24
+	}
+	
+	for from := start; from < end; from++ {
+		if g.Board[from]*player <= 0 {
+			continue
+		}
+		
+		seen := make(map[int]bool)
+		for _, die := range g.Dice {
+			if seen[die] {
+				continue
+			}
+			seen[die] = true
+			
+			// فاصله‌ی دقیق
+			var exactDistance int
+			if player == 1 {
+				exactDistance = from + 1
+			} else {
+				exactDistance = 24 - from
+			}
+			
+			canBearOff := false
+			if die == exactDistance {
+				canBearOff = true
+			} else if die > exactDistance {
+				// مجاز به شرطی که بالاترین مهره باشیم
+				isHighest := true
+				if player == 1 {
+					for i := 0; i < from; i++ {
+						if g.Board[i] > 0 {
+							isHighest = false
+							break
+						}
+					}
+				} else {
+					for i := from + 1; i < BoardSize; i++ {
+						if g.Board[i] < 0 {
+							isHighest = false
+							break
+						}
+					}
+				}
+				if isHighest {
+					canBearOff = true
+				}
+			}
+			
+			if canBearOff {
+				result = append(result, Move{From: from, To: -1})
+			}
+		}
+	}
+	return result
+}

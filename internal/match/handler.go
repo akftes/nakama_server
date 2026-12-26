@@ -453,6 +453,18 @@ func (m *backgammonMatch) handleRollDice(
 	}
 
 	noMoves := !s.Game.HasMovesLeft()
+	
+	// 🔒 لیست حرکت‌های مجاز (قبل از EndTurn، چون EndTurn تاس را پاک می‌کند)
+	var validMoves []transport.MoveDto
+	if !noMoves {
+		for _, mv := range s.Game.GetValidMoves(player) {
+			validMoves = append(validMoves, transport.MoveDto{
+				From: mv.From,
+				To:   mv.To,
+			})
+		}
+	}
+	
 	if noMoves {
 		s.AutoPassStreak[userID] = 0
 		s.Game.EndTurn()
@@ -463,15 +475,16 @@ func (m *backgammonMatch) handleRollDice(
 	data, _ := transport.Encode(&transport.ServerMessage{
 		Type: "dice_rolled",
 		Data: transport.DiceRolledData{
-			Dice:     dice,
-			NextTurn: s.userIDOf(s.Game.CurrentTurn),
-			Roller:   userID,
-			NoMoves:  noMoves,
+			Dice:       dice,
+			NextTurn:   s.userIDOf(s.Game.CurrentTurn),
+			Roller:     userID,
+			NoMoves:    noMoves,
+			ValidMoves: validMoves,
 		},
 	})
 	dispatcher.BroadcastMessage(config.OpDiceRolled, data, nil, nil, true)
-	logger.Info("Player %s rolled: %v (next_turn=%s, no_moves=%v)",
-		userID, dice, s.userIDOf(s.Game.CurrentTurn), noMoves)
+	logger.Info("Player %s rolled: %v (next_turn=%s, no_moves=%v, valid_moves=%d)",
+		userID, dice, s.userIDOf(s.Game.CurrentTurn), noMoves, len(validMoves))
 }
 
 func (m *backgammonMatch) handleMove(
